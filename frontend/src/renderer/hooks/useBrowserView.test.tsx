@@ -1,8 +1,12 @@
-import { resetConsumedPreviewTriggersForTest, useBrowserView, type BrowserNavState } from "./useBrowserView";
+import {
+	resetClosedTabsForTest,
+	resetConsumedPreviewTriggersForTest,
+	useBrowserView,
+	type BrowserNavState,
+} from "./useBrowserView";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BrowserMirrorFrame } from "../../main/browser-view-host";
 
 type Listener = (state: BrowserNavState) => void;
 type TabsListener = (state: import("../../main/browser-view-host").BrowserTabsState) => void;
@@ -33,6 +37,7 @@ function setupBridge() {
 	const devtoolsListeners = new Set<DevToolsListener>();
 	const activityListeners = new Set<ActivityListener>();
 	const bridge = {
+		nativeCompositionEnabled: false,
 		stateFor(viewId: string): BrowserNavState {
 			return {
 				viewId,
@@ -52,17 +57,7 @@ function setupBridge() {
 			isLoading: false,
 		})),
 		setBounds: vi.fn(),
-		capture: vi.fn(async (): Promise<BrowserMirrorFrame> => ({
-			dataUrl: "data:image/jpeg;base64,snapshot",
-			pixelWidth: 640,
-			pixelHeight: 480,
-			nativeBounds: { x: 12, y: 34, width: 320, height: 240 },
-			cssLeft: 0,
-			cssTop: 0,
-			cssWidth: 320,
-			cssHeight: 240,
-		})),
-		requestMirror: vi.fn(async () => false),
+		setOverlayOpen: vi.fn(),
 		navigate: vi.fn(async ({ viewId }: { viewId: string }) => bridge.stateFor(viewId)),
 		clear: vi.fn(async (viewId: string) => bridge.stateFor(viewId)),
 		goBack: vi.fn(async (viewId: string) => bridge.stateFor(viewId)),
@@ -84,14 +79,24 @@ function setupBridge() {
 			activeTabId: "t1",
 			tabs: [{ id: "t1", url: "http://localhost:3000/", title: "First", active: true }],
 		})),
+		openTab: vi.fn(async ({ viewId }: { viewId: string; url?: string }) => ({
+			viewId,
+			activeTabId: "t2",
+			tabs: [
+				{ id: "t1", url: "http://localhost:3000/", title: "First", active: false },
+				{ id: "t2", url: "", title: "", active: true },
+			],
+		})),
 		devtools: vi.fn(
-			async ({ viewId, operation }: {
+			async ({ viewId, operation, placement }: {
 				viewId: string;
-				operation: "open" | "close";
+				operation: "open" | "close" | "setPlacement";
+				placement?: "right" | "bottom" | "left" | "undocked";
 			}) => ({
 				viewId,
 				open: operation !== "close",
 				activeTabId: "t1",
+				placement: placement ?? "undocked",
 			}),
 		),
 		destroy: vi.fn(),
@@ -147,6 +152,7 @@ describe("useBrowserView", () => {
 		setFullscreenElement(null);
 		document.body.replaceChildren();
 		resetConsumedPreviewTriggersForTest();
+		resetClosedTabsForTest();
 	});
 
 	it("ensures a scoped browser view and reports the measured slot bounds", async () => {
@@ -222,134 +228,309 @@ describe("useBrowserView", () => {
 		expect(bridge.closeTab).toHaveBeenCalledWith({ viewId: "42:sess-1", tabId: "t2" });
 	});
 
-	it("holds a captured frame while selecting a tab so the native handoff does not flash", async () => {
+	it("remembers a closed tab so it can be reopened, and forgets it once reopened", async () => {
 		const bridge = setupBridge();
 		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
-		await waitFor(() => expect(result.current.viewId).toBe("42:sess-1"));
+
+		await waitFor(() => expect(result.current.tabs.map((tab) => tab.id)).toEqual(["t1"]));
 		act(() =>
-			bridge.emit({
+			bridge.emitTabs({
 				viewId: "42:sess-1",
-				url: "http://localhost:3000/",
-				title: "First tab",
-				canGoBack: false,
-				canGoForward: false,
-				isLoading: false,
+				activeTabId: "t2",
+				tabs: [
+					{ id: "t1", url: "http://localhost:3000/", title: "First", active: false },
+					{ id: "t2", url: "http://localhost:4173/", title: "Second", active: true },
+				],
+				change: { kind: "popup", tabId: "t2" },
 			}),
 		);
 
-		vi.useFakeTimers();
-		try {
-			await act(async () => {
-				await result.current.selectTab("t2");
-			});
+		await act(() => result.current.closeTab("t2"));
+		expect(result.current.closedTabs).toEqual([{ id: "t2", url: "http://localhost:4173/", title: "Second", favicon: undefined }]);
 
-			expect(bridge.capture).toHaveBeenCalledWith("42:sess-1");
-			expect(result.current.visualTransition).toMatchObject({
-				kind: "tab-switch",
-				snapshotUrl: "data:image/jpeg;base64,snapshot",
-			});
-
-			act(() => {
-				vi.advanceTimersByTime(260);
-			});
-			expect(result.current.visualTransition).toBeNull();
-		} finally {
-			vi.useRealTimers();
-		}
+		await act(() => result.current.reopenClosedTab("t2"));
+		expect(bridge.openTab).toHaveBeenCalledWith({ viewId: "42:sess-1", url: "http://localhost:4173/" });
+		expect(result.current.closedTabs).toEqual([]);
 	});
 
-	it("clears the previous tab handoff when selecting a blank tab", async () => {
+	// Regression: reopenClosedTab used to drop the entry from closedTabs before
+	// awaiting openTab, which throws BROWSER_TAB_LIMIT at the cap — losing the
+	// entry with no rollback and opening nothing.
+	it("refuses to reopen a closed tab at the tab cap, keeping the entry instead of losing it", async () => {
 		const bridge = setupBridge();
 		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
-		await waitFor(() => expect(result.current.viewId).toBe("42:sess-1"));
+
+		await waitFor(() => expect(result.current.tabs.map((tab) => tab.id)).toEqual(["t1"]));
 		act(() =>
-			bridge.emit({
+			bridge.emitTabs({
 				viewId: "42:sess-1",
-				url: "http://localhost:3000/",
-				title: "First tab",
-				canGoBack: false,
-				canGoForward: false,
-				isLoading: false,
+				activeTabId: "t2",
+				tabs: [
+					{ id: "t1", url: "http://localhost:3000/", title: "First", active: false },
+					{ id: "t2", url: "http://localhost:4173/", title: "Second", active: true },
+				],
+				change: { kind: "popup", tabId: "t2" },
 			}),
 		);
-		await act(async () => {
-			await result.current.prepareForOverlay();
-		});
-		expect(result.current.mirrorFrame).not.toBeNull();
+		await act(() => result.current.closeTab("t2"));
+		expect(result.current.closedTabs).toHaveLength(1);
 
-		bridge.selectTab.mockImplementationOnce(async ({ viewId, tabId }) => {
-			act(() =>
-				bridge.emit({
-					viewId,
-					url: "",
-					title: "",
-					canGoBack: false,
-					canGoForward: false,
-					isLoading: false,
-				}),
-			);
-			return {
-				viewId,
-				activeTabId: tabId,
-				tabs: [{ id: tabId, url: "", title: "", active: true }],
-			};
-		});
+		// Simulate 16 other tabs having opened since (e.g. via agent activity),
+		// hitting MAX_BROWSER_TABS.
+		act(() =>
+			bridge.emitTabs({
+				viewId: "42:sess-1",
+				activeTabId: "t1",
+				tabs: Array.from({ length: 16 }, (_, i) => ({
+					id: `t${i + 10}`,
+					url: `http://localhost:3000/${i}`,
+					title: `Tab ${i}`,
+					active: i === 0,
+				})),
+			}),
+		);
 
-		await act(async () => {
-			await result.current.selectTab("t1");
-		});
+		await act(() => result.current.reopenClosedTab("t2"));
 
-		expect(result.current.navState.url).toBe("");
-		expect(result.current.mirrorFrame).toBeNull();
-		expect(result.current.visualTransition).toBeNull();
+		expect(bridge.openTab).not.toHaveBeenCalled();
+		expect(result.current.closedTabs).toHaveLength(1);
+		expect(result.current.tabNotice).toBe("Reached the tab limit");
 	});
 
-	it("does not block tab switching on a slow transition capture", async () => {
+	// Regression: the same drop-before-await bug also loses the entry on any
+	// other openTab failure (e.g. a race where the cap is hit between the row
+	// rendering and the click) — restore it instead.
+	it("restores a closed-tab entry if reopening it fails", async () => {
 		const bridge = setupBridge();
-		const slot = createSlot();
-		const lateFrame: BrowserMirrorFrame = {
-			dataUrl: "data:image/jpeg;base64,late",
-			pixelWidth: 640,
-			pixelHeight: 480,
-			nativeBounds: { x: 12, y: 34, width: 320, height: 240 },
-			cssLeft: 0,
-			cssTop: 0,
-			cssWidth: 320,
-			cssHeight: 240,
-		};
-		bridge.capture.mockImplementation(
-			() => new Promise<BrowserMirrorFrame>((resolve) => window.setTimeout(() => resolve(lateFrame), 10_000)),
-		);
 		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
-		await waitFor(() => expect(result.current.viewId).toBe("42:sess-1"));
+
+		await waitFor(() => expect(result.current.tabs.map((tab) => tab.id)).toEqual(["t1"]));
 		act(() =>
-			bridge.emit({
+			bridge.emitTabs({
 				viewId: "42:sess-1",
-				url: "http://localhost:3000/",
-				title: "",
-				canGoBack: false,
-				canGoForward: false,
-				isLoading: false,
+				activeTabId: "t2",
+				tabs: [
+					{ id: "t1", url: "http://localhost:3000/", title: "First", active: false },
+					{ id: "t2", url: "http://localhost:4173/", title: "Second", active: true },
+				],
+				change: { kind: "popup", tabId: "t2" },
 			}),
 		);
-		act(() => result.current.slotRef(slot));
+		await act(() => result.current.closeTab("t2"));
+		expect(result.current.closedTabs).toHaveLength(1);
 
-		vi.useFakeTimers();
-		try {
-			let switchPromise: Promise<void> | undefined;
-			await act(async () => {
-				switchPromise = result.current.selectTab("t2");
-				await vi.advanceTimersByTimeAsync(180);
-			});
+		bridge.openTab.mockRejectedValueOnce(Object.assign(new Error("Browser tab limit reached"), { code: "BROWSER_TAB_LIMIT" }));
+		await act(() => result.current.reopenClosedTab("t2"));
 
-			expect(bridge.capture).toHaveBeenCalledWith("42:sess-1");
-			expect(bridge.selectTab).toHaveBeenCalledWith({ viewId: "42:sess-1", tabId: "t2" });
-			await act(async () => {
-				await switchPromise;
-			});
-		} finally {
-			vi.useRealTimers();
-		}
+		expect(result.current.closedTabs).toHaveLength(1);
+		expect(result.current.tabNotice).toBe("Couldn't reopen that tab");
+	});
+
+	// Regression: closeTab/selectTab are invoked fire-and-forget (`void
+	// onCloseTab(...)`) from the tabs rail, so a rejection used to become a
+	// silent unhandled rejection with zero user feedback.
+	it("surfaces a notice instead of throwing when closing or selecting a tab fails", async () => {
+		const bridge = setupBridge();
+		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
+		await waitFor(() => expect(result.current.tabs.map((tab) => tab.id)).toEqual(["t1"]));
+
+		bridge.closeTab.mockRejectedValueOnce(new Error("boom"));
+		await expect(act(() => result.current.closeTab("t1"))).resolves.toBeUndefined();
+		expect(result.current.tabNotice).toBe("Couldn't close that tab");
+
+		bridge.selectTab.mockRejectedValueOnce(new Error("boom"));
+		await expect(act(() => result.current.selectTab("t1"))).resolves.toBeUndefined();
+		expect(result.current.tabNotice).toBe("Couldn't switch to that tab");
+	});
+
+	// Regression: the main process can mutate its own tab state (e.g. the
+	// automation runtime's closeTarget callback removes the tab) before still
+	// reporting the close as failed. Without a resync, the renderer kept
+	// showing the already-closed tab's row forever — every retry re-failed
+	// identically since the main process had nothing left to close.
+	it("resyncs tab state from the main process after a failed close, instead of leaving a ghost row", async () => {
+		const bridge = setupBridge();
+		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
+		await waitFor(() => expect(result.current.tabs.map((tab) => tab.id)).toEqual(["t1"]));
+		act(() =>
+			bridge.emitTabs({
+				viewId: "42:sess-1",
+				activeTabId: "t2",
+				tabs: [
+					{ id: "t1", url: "http://localhost:3000/", title: "First", active: false },
+					{ id: "t2", url: "http://localhost:4173/", title: "Second", active: true },
+				],
+				change: { kind: "popup", tabId: "t2" },
+			}),
+		);
+
+		// The close call rejects, but the main process actually removed t2
+		// already — getTabs reflects that reality.
+		bridge.closeTab.mockRejectedValueOnce(new Error("agent-browser lost the connection mid-command"));
+		bridge.getTabs.mockResolvedValueOnce({
+			viewId: "42:sess-1",
+			activeTabId: "t1",
+			tabs: [{ id: "t1", url: "http://localhost:3000/", title: "First", active: true }],
+		});
+
+		await act(() => result.current.closeTab("t2"));
+
+		await waitFor(() => expect(result.current.tabs.map((tab) => tab.id)).toEqual(["t1"]));
+	});
+
+	// Regression: closeTab can silently no-op — the underlying native close
+	// fails and the tab stays in session.tabs — and the recently-closed
+	// capture used to run before ever checking the response, so a tab that
+	// visibly failed to close still showed up as "closed" anyway.
+	it("does not remember a tab as closed when the main process reports it is still open", async () => {
+		const bridge = setupBridge();
+		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
+
+		await waitFor(() => expect(result.current.tabs.map((tab) => tab.id)).toEqual(["t1"]));
+		act(() =>
+			bridge.emitTabs({
+				viewId: "42:sess-1",
+				activeTabId: "t2",
+				tabs: [
+					{ id: "t1", url: "http://localhost:3000/", title: "First", active: false },
+					{ id: "t2", url: "http://localhost:4173/", title: "Second", active: true },
+				],
+				change: { kind: "popup", tabId: "t2" },
+			}),
+		);
+
+		bridge.closeTab.mockResolvedValueOnce({
+			viewId: "42:sess-1",
+			activeTabId: "t2",
+			tabs: [
+				{ id: "t1", url: "http://localhost:3000/", title: "First", active: false },
+				{ id: "t2", url: "http://localhost:4173/", title: "Second", active: true },
+			],
+		});
+		await act(() => result.current.closeTab("t2"));
+
+		expect(result.current.closedTabs).toEqual([]);
+		expect(result.current.tabs.map((tab) => tab.id)).toEqual(["t1", "t2"]);
+	});
+
+	it("does not remember a closed blank tab, since there is nothing to reopen", async () => {
+		const bridge = setupBridge();
+		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
+
+		await waitFor(() => expect(result.current.tabs.map((tab) => tab.id)).toEqual(["t1"]));
+		act(() =>
+			bridge.emitTabs({
+				viewId: "42:sess-1",
+				activeTabId: "t2",
+				tabs: [
+					{ id: "t1", url: "", title: "", active: false },
+					{ id: "t2", url: "http://localhost:4173/", title: "Second", active: true },
+				],
+				change: { kind: "popup", tabId: "t2" },
+			}),
+		);
+
+		bridge.closeTab.mockResolvedValueOnce({
+			viewId: "42:sess-1",
+			activeTabId: "t2",
+			tabs: [{ id: "t2", url: "http://localhost:4173/", title: "Second", active: true }],
+		});
+		await act(() => result.current.closeTab("t1"));
+		expect(result.current.closedTabs).toEqual([]);
+	});
+
+	// Regression: the main process reports a freshly-opened tab as the literal
+	// string "about:blank" once its initial load settles (see
+	// isBlankBrowserEntry in browser-view-host.ts), not an empty string. A
+	// plain truthiness check on the url treated that as "real" content, so
+	// closing a tab nobody had navigated in showed up in Recently Closed.
+	it("does not remember a closed about:blank tab, since there is nothing to reopen", async () => {
+		const bridge = setupBridge();
+		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
+
+		await waitFor(() => expect(result.current.tabs.map((tab) => tab.id)).toEqual(["t1"]));
+		act(() =>
+			bridge.emitTabs({
+				viewId: "42:sess-1",
+				activeTabId: "t2",
+				tabs: [
+					{ id: "t1", url: "about:blank", title: "", active: false },
+					{ id: "t2", url: "http://localhost:4173/", title: "Second", active: true },
+				],
+				change: { kind: "popup", tabId: "t2" },
+			}),
+		);
+
+		bridge.closeTab.mockResolvedValueOnce({
+			viewId: "42:sess-1",
+			activeTabId: "t2",
+			tabs: [{ id: "t2", url: "http://localhost:4173/", title: "Second", active: true }],
+		});
+		await act(() => result.current.closeTab("t1"));
+		expect(result.current.closedTabs).toEqual([]);
+	});
+
+	// Regression: unlike live tabs (kept alive in the main process and simply
+	// re-fetched), Recently Closed was built up purely from this hook's own
+	// state — so switching sessions and back lost the list for good, even
+	// though nothing about that session actually changed.
+	it("keeps a session's Recently Closed list across switching away and back", async () => {
+		const bridge = setupBridge();
+		const { result, rerender } = renderHook(
+			({ sessionId }) => useBrowserView({ sessionId, active: true, poppedOut: false }),
+			{ initialProps: { sessionId: "sess-1" } },
+		);
+		await waitFor(() => expect(result.current.tabs.map((tab) => tab.id)).toEqual(["t1"]));
+		act(() =>
+			bridge.emitTabs({
+				viewId: "42:sess-1",
+				activeTabId: "t2",
+				tabs: [
+					{ id: "t1", url: "http://localhost:3000/", title: "First", active: false },
+					{ id: "t2", url: "http://localhost:4173/", title: "Second", active: true },
+				],
+				change: { kind: "popup", tabId: "t2" },
+			}),
+		);
+		await act(() => result.current.closeTab("t2"));
+		expect(result.current.closedTabs).toEqual([{ id: "t2", url: "http://localhost:4173/", title: "Second", favicon: undefined }]);
+
+		rerender({ sessionId: "sess-2" });
+		await waitFor(() => expect(result.current.viewId).toBe("42:sess-2"));
+		expect(result.current.closedTabs).toEqual([]);
+
+		rerender({ sessionId: "sess-1" });
+		await waitFor(() => expect(result.current.viewId).toBe("42:sess-1"));
+		expect(result.current.closedTabs).toEqual([{ id: "t2", url: "http://localhost:4173/", title: "Second", favicon: undefined }]);
+	});
+
+	it("forgets a session's Recently Closed list once the session is genuinely terminated", async () => {
+		const bridge = setupBridge();
+		const { result, rerender } = renderHook(
+			({ terminated }) => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false, terminated }),
+			{ initialProps: { terminated: false } },
+		);
+		await waitFor(() => expect(result.current.tabs.map((tab) => tab.id)).toEqual(["t1"]));
+		act(() =>
+			bridge.emitTabs({
+				viewId: "42:sess-1",
+				activeTabId: "t2",
+				tabs: [
+					{ id: "t1", url: "http://localhost:3000/", title: "First", active: false },
+					{ id: "t2", url: "http://localhost:4173/", title: "Second", active: true },
+				],
+				change: { kind: "popup", tabId: "t2" },
+			}),
+		);
+		await act(() => result.current.closeTab("t2"));
+		expect(result.current.closedTabs).toHaveLength(1);
+
+		rerender({ terminated: true });
+		await waitFor(() => expect(result.current.viewId).toBe(""));
+
+		const revived = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
+		await waitFor(() => expect(revived.result.current.tabs.map((tab) => tab.id)).toEqual(["t1"]));
+		expect(revived.result.current.closedTabs).toEqual([]);
 	});
 
 	it("remeasures the live native view while moving between panel and maximized browser slots", async () => {
@@ -391,109 +572,6 @@ describe("useBrowserView", () => {
 				visible: true,
 			}),
 		);
-		expect(bridge.capture).not.toHaveBeenCalled();
-		expect(bridge.setBounds.mock.calls.some(([payload]) => payload.parked)).toBe(false);
-	});
-
-	it("primes a browser frame before opening renderer overlays above the native view", async () => {
-		const bridge = setupBridge();
-		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
-		await waitFor(() => expect(result.current.viewId).toBe("42:sess-1"));
-		act(() =>
-			bridge.emit({
-				viewId: "42:sess-1",
-				url: "http://localhost:3000/",
-				title: "",
-				canGoBack: false,
-				canGoForward: false,
-				isLoading: false,
-			}),
-		);
-
-		await act(async () => {
-			await result.current.prepareForOverlay();
-		});
-
-		expect(bridge.capture).toHaveBeenCalledWith("42:sess-1");
-		expect(result.current.mirrorFrame?.dataUrl).toBe("data:image/jpeg;base64,snapshot");
-	});
-
-	it("explicitly finishes a prepared overlay and restores the live view", async () => {
-		const bridge = setupBridge();
-		const slot = createSlot();
-		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
-		await waitFor(() => expect(result.current.viewId).toBe("42:sess-1"));
-		act(() =>
-			bridge.emit({
-				viewId: "42:sess-1",
-				url: "http://localhost:3000/",
-				title: "First tab",
-				canGoBack: false,
-				canGoForward: false,
-				isLoading: false,
-			}),
-		);
-		act(() => result.current.slotRef(slot));
-		await act(() => result.current.prepareForOverlay());
-		expect(result.current.mirrorFrame?.dataUrl).toBe("data:image/jpeg;base64,snapshot");
-
-		bridge.setBounds.mockClear();
-		act(() => {
-			(result.current as typeof result.current & { finishOverlay?: () => void }).finishOverlay?.();
-		});
-
-		expect(result.current.mirrorFrame?.dataUrl).toBe("data:image/jpeg;base64,snapshot");
-		await waitFor(() =>
-			expect(bridge.setBounds).toHaveBeenCalledWith({
-				viewId: "42:sess-1",
-				rect: { x: 12, y: 34, width: 320, height: 240 },
-				visible: true,
-			}),
-		);
-	});
-
-	it("ignores a prepared frame that resolves after the overlay finishes", async () => {
-		let resolveCapture!: (frame: BrowserMirrorFrame) => void;
-		const bridge = setupBridge();
-		bridge.capture.mockImplementationOnce(
-			() =>
-				new Promise<BrowserMirrorFrame>((resolve) => {
-					resolveCapture = resolve;
-				}),
-		);
-		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
-		await waitFor(() => expect(result.current.viewId).toBe("42:sess-1"));
-		act(() =>
-			bridge.emit({
-				viewId: "42:sess-1",
-				url: "http://localhost:3000/",
-				title: "First tab",
-				canGoBack: false,
-				canGoForward: false,
-				isLoading: false,
-			}),
-		);
-
-		let pending!: Promise<void>;
-		act(() => {
-			pending = result.current.prepareForOverlay();
-		});
-		act(() => result.current.finishOverlay());
-		await act(async () => {
-			resolveCapture({
-				dataUrl: "data:image/jpeg;base64,late-snapshot",
-				pixelWidth: 640,
-				pixelHeight: 480,
-				nativeBounds: { x: 12, y: 34, width: 320, height: 240 },
-				cssLeft: 0,
-				cssTop: 0,
-				cssWidth: 320,
-				cssHeight: 240,
-			});
-			await pending;
-		});
-
-		expect(result.current.mirrorFrame).toBeNull();
 	});
 
 	it("clamps the native view to its resizable-panel column when the slot overspills", async () => {
@@ -535,7 +613,10 @@ describe("useBrowserView", () => {
 		await waitFor(() =>
 			expect(bridge.setBounds).toHaveBeenCalledWith({
 				viewId: "42:sess-1",
-				rect: { x: 100, y: 34, width: 150, height: 240 },
+				// Left edge is inset by the resize handle's reserved 6px (see
+				// RESIZE_HANDLE_RESERVE_PX in useBrowserView.ts) so the handle's
+				// hit area, inside this same column, is never covered by the view.
+				rect: { x: 106, y: 34, width: 144, height: 240 },
 				visible: true,
 			}),
 		);
@@ -634,7 +715,7 @@ describe("useBrowserView", () => {
 		expect(bridge.destroy).not.toHaveBeenCalled();
 	});
 
-	it("parks the view over a captured frame while a modal dialog is open, then restores it on close", async () => {
+	it("does not snapshot or park the native page for an ordinary modal dialog", async () => {
 		const bridge = setupBridge();
 		const slot = createSlot();
 		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
@@ -667,33 +748,16 @@ describe("useBrowserView", () => {
 			document.body.appendChild(dialog);
 			await Promise.resolve();
 		});
-		await waitFor(() =>
-			expect(bridge.setBounds).toHaveBeenLastCalledWith({
-				viewId: "42:sess-1",
-				rect: { x: 12, y: 34, width: 320, height: 240 },
-				visible: true,
-				parked: true,
-			}),
-		);
-		expect(bridge.capture).toHaveBeenCalledWith("42:sess-1");
-		await waitFor(() => expect(result.current.mirrorFrame?.dataUrl).toBe("data:image/jpeg;base64,snapshot"));
+		expect(bridge.setBounds).not.toHaveBeenCalled();
 
 		bridge.setBounds.mockClear();
 		await act(async () => {
 			dialog.remove();
 			await Promise.resolve();
 		});
-		await waitFor(() =>
-			expect(bridge.setBounds).toHaveBeenLastCalledWith({
-				viewId: "42:sess-1",
-				rect: { x: 12, y: 34, width: 320, height: 240 },
-				visible: true,
-			}),
-		);
-		await waitFor(() => expect(result.current.mirrorFrame).toBeNull());
 	});
 
-	it("parks the native view while a browser overlay is open", async () => {
+	it("raises the shell above the live native view while a browser overlay is open", async () => {
 		const bridge = setupBridge();
 		const slot = createSlot();
 		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
@@ -718,7 +782,6 @@ describe("useBrowserView", () => {
 			}),
 		);
 
-		bridge.setBounds.mockClear();
 		const menu = document.createElement("div");
 		menu.setAttribute("role", "menu");
 		menu.setAttribute("data-browser-native-overlay", "true");
@@ -728,24 +791,11 @@ describe("useBrowserView", () => {
 			await Promise.resolve();
 		});
 
-		await waitFor(() =>
-			expect(bridge.setBounds).toHaveBeenLastCalledWith({
-				viewId: "42:sess-1",
-				rect: { x: 12, y: 34, width: 320, height: 240 },
-				visible: true,
-				parked: true,
-			}),
-		);
+		await waitFor(() => expect(bridge.setOverlayOpen).toHaveBeenCalledWith(true));
 	});
 
-	it("keeps the native view visible until the overlay snapshot has painted", async () => {
+	it("opens a browser overlay without waiting for a snapshot", async () => {
 		const bridge = setupBridge();
-		let releaseCapture: ((frame: BrowserMirrorFrame) => void) | undefined;
-		bridge.capture.mockImplementationOnce(
-			() => new Promise<BrowserMirrorFrame>((resolve) => {
-				releaseCapture = resolve;
-			}),
-		);
 		const slot = createSlot();
 		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
 		await waitFor(() => expect(bridge.ensure).toHaveBeenCalledWith("sess-1"));
@@ -762,7 +812,6 @@ describe("useBrowserView", () => {
 		act(() => result.current.slotRef(slot));
 		await waitFor(() => expect(result.current.navState.url).toBe("http://localhost:3000/"));
 
-		bridge.setBounds.mockClear();
 		const menu = document.createElement("div");
 		menu.setAttribute("role", "menu");
 		menu.setAttribute("data-browser-native-overlay", "true");
@@ -771,33 +820,50 @@ describe("useBrowserView", () => {
 			document.body.appendChild(menu);
 			await Promise.resolve();
 		});
-		await waitFor(() => expect(bridge.capture).toHaveBeenCalledWith("42:sess-1"));
-		expect(bridge.setBounds).not.toHaveBeenCalledWith(expect.objectContaining({ parked: true }));
+		await waitFor(() => expect(bridge.setOverlayOpen).toHaveBeenCalledWith(true));
+	});
 
-		await act(async () => {
-			releaseCapture?.({
-				dataUrl: "data:image/jpeg;base64,snapshot",
-				pixelWidth: 640,
-				pixelHeight: 480,
-				nativeBounds: { x: 12, y: 34, width: 320, height: 240 },
-				cssLeft: 0,
-				cssTop: 0,
-				cssWidth: 320,
-				cssHeight: 240,
-			});
-		});
-		await waitFor(() => expect(result.current.mirrorFrame?.dataUrl).toBe("data:image/jpeg;base64,snapshot"));
+	it("keeps the native page live while native composition raises a browser overlay", async () => {
+		const bridge = setupBridge();
+		const slot = createSlot();
+		const { result } = renderHook(() => useBrowserView({ sessionId: "sess-1", active: true, poppedOut: false }));
+
+		await waitFor(() => expect(bridge.ensure).toHaveBeenCalledWith("sess-1"));
+		act(() =>
+			bridge.emit({
+				viewId: "42:sess-1",
+				url: "http://localhost:3000/",
+				title: "",
+				canGoBack: false,
+				canGoForward: false,
+				isLoading: false,
+			}),
+		);
+		act(() => result.current.slotRef(slot));
 		await waitFor(() =>
-			expect(bridge.setBounds).toHaveBeenLastCalledWith({
+			expect(bridge.setBounds).toHaveBeenCalledWith({
 				viewId: "42:sess-1",
 				rect: { x: 12, y: 34, width: 320, height: 240 },
 				visible: true,
-				parked: true,
 			}),
 		);
+
+		const menu = document.createElement("div");
+		menu.setAttribute("role", "menu");
+		menu.setAttribute("data-browser-native-overlay", "true");
+		menu.setAttribute("data-state", "open");
+		await act(async () => {
+			document.body.appendChild(menu);
+			await Promise.resolve();
+		});
+
+		await waitFor(() => expect(bridge.setOverlayOpen).toHaveBeenCalledWith(true));
+
+		menu.remove();
+		await waitFor(() => expect(bridge.setOverlayOpen).toHaveBeenLastCalledWith(false));
 	});
 
-	it("re-parks when a reused portal flips data-state in place under rapid toggling", async () => {
+	it("tracks a reused portal when its data-state flips in place", async () => {
 		// Radix reuses its portal node and flips data-state="open"↔"closed" without
 		// adding/removing a body child. A childList-only observer misses this, so the
 		// view stays un-parked while the dropdown is open. The hardened observer must
@@ -833,27 +899,13 @@ describe("useBrowserView", () => {
 			portal.setAttribute("data-state", "open");
 			await Promise.resolve();
 		});
-		await waitFor(() =>
-			expect(bridge.setBounds).toHaveBeenLastCalledWith({
-				viewId: "42:sess-1",
-				rect: { x: 12, y: 34, width: 320, height: 240 },
-				visible: true,
-				parked: true,
-			}),
-		);
+		await waitFor(() => expect(bridge.setOverlayOpen).toHaveBeenCalledWith(true));
 
-		bridge.setBounds.mockClear();
 		await act(async () => {
 			portal.setAttribute("data-state", "closed");
 			await Promise.resolve();
 		});
-		await waitFor(() =>
-			expect(bridge.setBounds).toHaveBeenLastCalledWith({
-				viewId: "42:sess-1",
-				rect: { x: 12, y: 34, width: 320, height: 240 },
-				visible: true,
-			}),
-		);
+		await waitFor(() => expect(bridge.setOverlayOpen).toHaveBeenLastCalledWith(false));
 	});
 
 	it("updates nav state only for the current view", async () => {

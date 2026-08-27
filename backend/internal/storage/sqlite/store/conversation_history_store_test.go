@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,6 +44,30 @@ func conversationFixture(t *testing.T) (*sqlite.Store, domain.SessionID, string)
 		t.Fatalf("claim controller generation: %v", err)
 	}
 	return s, session.ID, conversation.ID
+}
+
+func texts(messages []domain.ConversationMessage) []string {
+	out := make([]string, 0, len(messages))
+	for _, message := range messages {
+		out = append(out, message.Text)
+	}
+	return out
+}
+
+func activitySummaries(activities []domain.ConversationActivity) []string {
+	out := make([]string, 0, len(activities))
+	for _, activity := range activities {
+		out = append(out, activity.Summary)
+	}
+	return out
+}
+
+func turnIDs(turns []domain.ConversationTurn) []string {
+	out := make([]string, 0, len(turns))
+	for _, turn := range turns {
+		out = append(out, turn.ID)
+	}
+	return out
 }
 
 func TestProjectConversationRebindsAcrossOrchestratorReplacement(t *testing.T) {
@@ -160,6 +185,136 @@ func TestProviderEventIdentityDeduplicatesTheWholeProjection(t *testing.T) {
 	}
 }
 
+func TestCommandOutputStopsChangingAfterTruncation(t *testing.T) {
+	s, _, conversation := conversationFixture(t)
+	ctx := context.Background()
+	if err := s.UpsertActivity(ctx, conversation, "provider-turn-1", domain.ConversationActivity{
+		ID:             "activity-output-cap",
+		Kind:           domain.ActivityKindCommand,
+		Status:         domain.ActivityStatusRunning,
+		Summary:        "npm run dev",
+		ProviderItemID: "exec-output-cap",
+	}, histClock); err != nil {
+		t.Fatalf("seed command activity: %v", err)
+	}
+
+	truncatedAt := histClock.Add(time.Second)
+	found, err := s.AppendCommandOutput(ctx, conversation, "exec-output-cap",
+		strings.Repeat("x", store.MaxCommandOutputChars+1), truncatedAt)
+	if err != nil || !found {
+		t.Fatalf("append output through cap: found=%v err=%v", found, err)
+	}
+
+	snapshot, err := s.LoadConversationSnapshot(ctx, conversation)
+	if err != nil {
+		t.Fatalf("load capped snapshot: %v", err)
+	}
+	if len(snapshot.Activities) != 1 {
+		t.Fatalf("activities = %d, want 1", len(snapshot.Activities))
+	}
+	capped := snapshot.Activities[0]
+	if len(capped.CommandOutput) != store.MaxCommandOutputChars || !capped.CommandOutputTruncated {
+		t.Fatalf("capped output = %d chars truncated=%v, want %d/true",
+			len(capped.CommandOutput), capped.CommandOutputTruncated, store.MaxCommandOutputChars)
+	}
+	cdcAfterCap, err := s.LatestSeq(ctx)
+	if err != nil {
+		t.Fatalf("read CDC head after cap: %v", err)
+	}
+
+	found, err = s.AppendCommandOutput(ctx, conversation, "exec-output-cap", "still running\n", truncatedAt.Add(time.Second))
+	if err != nil || !found {
+		t.Fatalf("append output after cap: found=%v err=%v", found, err)
+	}
+	snapshot, err = s.LoadConversationSnapshot(ctx, conversation)
+	if err != nil {
+		t.Fatalf("load snapshot after capped delta: %v", err)
+	}
+	after := snapshot.Activities[0]
+	if after.CommandOutput != capped.CommandOutput || !after.CommandOutputTruncated {
+		t.Fatalf("capped output changed after another delta: len=%d truncated=%v",
+			len(after.CommandOutput), after.CommandOutputTruncated)
+	}
+	if after.Revision != capped.Revision {
+		t.Errorf("revision after capped delta = %d, want unchanged %d", after.Revision, capped.Revision)
+	}
+	if !after.UpdatedAt.Equal(capped.UpdatedAt) {
+		t.Errorf("updated_at after capped delta = %s, want unchanged %s", after.UpdatedAt, capped.UpdatedAt)
+	}
+	cdcAfterNoop, err := s.LatestSeq(ctx)
+	if err != nil {
+		t.Fatalf("read CDC head after capped delta: %v", err)
+	}
+	if cdcAfterNoop != cdcAfterCap {
+		t.Errorf("CDC head after capped delta = %d, want unchanged %d", cdcAfterNoop, cdcAfterCap)
+	}
+}
+
+func TestActivityStreamedTextStopsChangingAfterTruncation(t *testing.T) {
+	s, _, conversation := conversationFixture(t)
+	ctx := context.Background()
+	if err := s.UpsertActivity(ctx, conversation, "provider-turn-1", domain.ConversationActivity{
+		ID:             "activity-text-cap",
+		Kind:           domain.ActivityKindReasoning,
+		Status:         domain.ActivityStatusRunning,
+		Summary:        "Reasoning",
+		ProviderItemID: "reasoning-text-cap",
+	}, histClock); err != nil {
+		t.Fatalf("seed reasoning activity: %v", err)
+	}
+
+	truncatedAt := histClock.Add(time.Second)
+	found, err := s.AppendActivityStreamedText(ctx, conversation, "reasoning-text-cap",
+		strings.Repeat("x", store.MaxStreamedTextChars+1), truncatedAt)
+	if err != nil || !found {
+		t.Fatalf("append streamed text through cap: found=%v err=%v", found, err)
+	}
+	snapshot, err := s.LoadConversationSnapshot(ctx, conversation)
+	if err != nil {
+		t.Fatalf("load capped snapshot: %v", err)
+	}
+	if len(snapshot.Activities) != 1 {
+		t.Fatalf("activities = %d, want 1", len(snapshot.Activities))
+	}
+	capped := snapshot.Activities[0]
+	if len(capped.StreamedText) != store.MaxStreamedTextChars || !capped.StreamedTextTruncated {
+		t.Fatalf("capped streamed text = %d chars truncated=%v, want %d/true",
+			len(capped.StreamedText), capped.StreamedTextTruncated, store.MaxStreamedTextChars)
+	}
+	cdcAfterCap, err := s.LatestSeq(ctx)
+	if err != nil {
+		t.Fatalf("read CDC head after cap: %v", err)
+	}
+
+	found, err = s.AppendActivityStreamedText(ctx, conversation, "reasoning-text-cap",
+		"still reasoning", truncatedAt.Add(time.Second))
+	if err != nil || !found {
+		t.Fatalf("append streamed text after cap: found=%v err=%v", found, err)
+	}
+	snapshot, err = s.LoadConversationSnapshot(ctx, conversation)
+	if err != nil {
+		t.Fatalf("load snapshot after capped delta: %v", err)
+	}
+	after := snapshot.Activities[0]
+	if after.StreamedText != capped.StreamedText || !after.StreamedTextTruncated {
+		t.Fatalf("capped streamed text changed after another delta: len=%d truncated=%v",
+			len(after.StreamedText), after.StreamedTextTruncated)
+	}
+	if after.Revision != capped.Revision {
+		t.Errorf("revision after capped delta = %d, want unchanged %d", after.Revision, capped.Revision)
+	}
+	if !after.UpdatedAt.Equal(capped.UpdatedAt) {
+		t.Errorf("updated_at after capped delta = %s, want unchanged %s", after.UpdatedAt, capped.UpdatedAt)
+	}
+	cdcAfterNoop, err := s.LatestSeq(ctx)
+	if err != nil {
+		t.Fatalf("read CDC head after capped delta: %v", err)
+	}
+	if cdcAfterNoop != cdcAfterCap {
+		t.Errorf("CDC head after capped delta = %d, want unchanged %d", cdcAfterNoop, cdcAfterCap)
+	}
+}
+
 func TestConversationSnapshotPagesCombinedTimelineBySequence(t *testing.T) {
 	s, session, conversation := conversationFixture(t)
 	ctx := context.Background()
@@ -190,6 +345,211 @@ func TestConversationSnapshotPagesCombinedTimelineBySequence(t *testing.T) {
 	}
 	if got := []string{older.Messages[0].Text, older.Messages[1].Text}; !reflect.DeepEqual(got, []string{"two", "three"}) {
 		t.Fatalf("older messages = %v", got)
+	}
+}
+
+func TestProjectConversationPageStartsAtCurrentContextReset(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "project-reset")
+
+	firstRecord := sampleRecord("project-reset")
+	firstRecord.Kind = domain.KindOrchestrator
+	firstRecord.Mode = domain.SessionModeChat
+	first, err := s.CreateSession(ctx, firstRecord)
+	if err != nil {
+		t.Fatalf("create first orchestrator: %v", err)
+	}
+	conversation, err := s.CreateConversation(ctx, "project-reset-conversation", domain.ConversationScopeProject,
+		"project-reset", first.ID, histClock)
+	if err != nil {
+		t.Fatalf("create project conversation: %v", err)
+	}
+	if _, err := s.AppendUserMessage(ctx, conversation.ID, first.ID, "gen-1", domain.ConversationMessage{
+		ID: "old-message", Text: "old orchestrator history", Origin: domain.MessageOriginHuman,
+	}, "old-turn", histClock.Add(time.Second)); err != nil {
+		t.Fatalf("append old message: %v", err)
+	}
+	if err := s.UpsertActivity(ctx, conversation.ID, "", domain.ConversationActivity{
+		ID: "old-activity", Kind: domain.ActivityKindSystem, Status: domain.ActivityStatusCompleted,
+		Summary: "old project activity", ProviderItemID: "old-project-history",
+	}, histClock.Add(2*time.Second)); err != nil {
+		t.Fatalf("append old activity: %v", err)
+	}
+
+	secondRecord := sampleRecord("project-reset")
+	secondRecord.Kind = domain.KindOrchestrator
+	secondRecord.Mode = domain.SessionModeChat
+	second, err := s.CreateSession(ctx, secondRecord)
+	if err != nil {
+		t.Fatalf("create replacement orchestrator: %v", err)
+	}
+	rebound, err := s.CreateConversation(ctx, "unused-replacement-conversation", domain.ConversationScopeProject,
+		"project-reset", second.ID, histClock.Add(3*time.Second))
+	if err != nil {
+		t.Fatalf("rebind project conversation: %v", err)
+	}
+	if rebound.ID != conversation.ID {
+		t.Fatalf("rebound conversation = %q, want %q", rebound.ID, conversation.ID)
+	}
+	pending, err := s.LoadConversationSnapshotPage(ctx, conversation.ID, 0, 10)
+	if err != nil {
+		t.Fatalf("pending reset page: %v", err)
+	}
+	if len(pending.Messages) != 0 || len(pending.Activities) != 0 || len(pending.Turns) != 0 || pending.HasMoreBefore {
+		t.Fatalf("pending reset page = messages %#v activities %#v turns %#v hasMore %v, want empty",
+			pending.Messages, pending.Activities, pending.Turns, pending.HasMoreBefore)
+	}
+	if err := s.UpsertActivity(ctx, conversation.ID, "", domain.ConversationActivity{
+		ID: "context-reset", Kind: domain.ActivityKindSystem, Status: domain.ActivityStatusCompleted,
+		Summary:        "Started a fresh agent context.",
+		ProviderItemID: domain.ConversationContextResetProviderItemID(second.ID),
+	}, histClock.Add(4*time.Second)); err != nil {
+		t.Fatalf("append reset boundary: %v", err)
+	}
+	if _, err := s.AppendUserMessage(ctx, conversation.ID, second.ID, "gen-2", domain.ConversationMessage{
+		ID: "fresh-message", Text: "fresh orchestrator work", Origin: domain.MessageOriginHuman,
+	}, "fresh-turn", histClock.Add(5*time.Second)); err != nil {
+		t.Fatalf("append fresh message: %v", err)
+	}
+
+	page, err := s.LoadConversationSnapshotPage(ctx, conversation.ID, 0, 10)
+	if err != nil {
+		t.Fatalf("LoadConversationSnapshotPage: %v", err)
+	}
+	if got := texts(page.Messages); !reflect.DeepEqual(got, []string{"fresh orchestrator work"}) {
+		t.Fatalf("page messages = %v", got)
+	}
+	if got := activitySummaries(page.Activities); len(got) != 0 {
+		t.Fatalf("page activities = %v", got)
+	}
+	if got := turnIDs(page.Turns); !reflect.DeepEqual(got, []string{"fresh-turn"}) {
+		t.Fatalf("page turns = %v", got)
+	}
+	if page.HasMoreBefore {
+		t.Fatalf("page HasMoreBefore = true; old orchestrator history must not be pageable from replacement")
+	}
+
+	older, err := s.LoadConversationSnapshotPage(ctx, conversation.ID, page.OldestSequence, 10)
+	if err != nil {
+		t.Fatalf("older page: %v", err)
+	}
+	if len(older.Messages) != 0 || len(older.Activities) != 0 || older.HasMoreBefore {
+		t.Fatalf("older page = messages %#v activities %#v hasMore %v, want empty at reset boundary",
+			older.Messages, older.Activities, older.HasMoreBefore)
+	}
+}
+
+func TestProjectConversationFreshContextRebindWritesResetBoundaryAtomically(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "project-atomic-reset")
+
+	firstRecord := sampleRecord("project-atomic-reset")
+	firstRecord.Kind = domain.KindOrchestrator
+	firstRecord.Mode = domain.SessionModeChat
+	first, err := s.CreateSession(ctx, firstRecord)
+	if err != nil {
+		t.Fatalf("create first orchestrator: %v", err)
+	}
+	conversation, err := s.CreateConversation(ctx, "project-atomic-conversation", domain.ConversationScopeProject,
+		"project-atomic-reset", first.ID, histClock)
+	if err != nil {
+		t.Fatalf("create project conversation: %v", err)
+	}
+	if _, err := s.AppendUserMessage(ctx, conversation.ID, first.ID, "gen-1", domain.ConversationMessage{
+		ID: "old-message", Text: "old orchestrator history", Origin: domain.MessageOriginHuman,
+	}, "old-turn", histClock.Add(time.Second)); err != nil {
+		t.Fatalf("append old message: %v", err)
+	}
+
+	secondRecord := sampleRecord("project-atomic-reset")
+	secondRecord.Kind = domain.KindOrchestrator
+	secondRecord.Mode = domain.SessionModeChat
+	second, err := s.CreateSession(ctx, secondRecord)
+	if err != nil {
+		t.Fatalf("create replacement orchestrator: %v", err)
+	}
+	rebound, err := s.CreateProjectConversationWithContextReset(ctx, "unused-atomic-conversation",
+		"project-atomic-reset", second.ID, domain.ConversationActivity{
+			ID: "context-reset", Kind: domain.ActivityKindSystem, Status: domain.ActivityStatusCompleted,
+			Summary:        "Agent context reset.",
+			ProviderItemID: domain.ConversationContextResetProviderItemID(second.ID),
+		}, histClock.Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("atomic rebind: %v", err)
+	}
+	if rebound.ID != conversation.ID {
+		t.Fatalf("rebound conversation = %q, want %q", rebound.ID, conversation.ID)
+	}
+	page, err := s.LoadConversationSnapshotPage(ctx, conversation.ID, 0, 10)
+	if err != nil {
+		t.Fatalf("LoadConversationSnapshotPage: %v", err)
+	}
+	if len(page.Messages) != 0 || len(page.Activities) != 0 || len(page.Turns) != 0 || page.HasMoreBefore {
+		t.Fatalf("page after atomic reset = messages %#v activities %#v turns %#v hasMore %v, want empty",
+			page.Messages, page.Activities, page.Turns, page.HasMoreBefore)
+	}
+}
+
+// A promotion reservation removes only the selected row from automatic drain.
+// Without the conditional reservation, two clients can steer the same queued
+// message or the drain loop can start it as a fresh turn while steering is in
+// flight.
+func TestQueuedTurnPromotionReservationPreservesTheOtherQueueOrder(t *testing.T) {
+	s, session, conversation := conversationFixture(t)
+	ctx := context.Background()
+	for i, text := range []string{"first queued", "second queued", "third queued"} {
+		turnID := fmt.Sprintf("queued-%d", i+1)
+		created, err := s.AppendUserMessage(ctx, conversation, session, "gen-1",
+			domain.ConversationMessage{
+				ID: turnID + "-message", Text: text, Origin: domain.MessageOriginHuman,
+			}, turnID, histClock.Add(time.Duration(i)*time.Second))
+		if err != nil || !created {
+			t.Fatalf("append %s: created=%v err=%v", turnID, created, err)
+		}
+	}
+
+	selected, err := s.ReserveQueuedTurnForPromotion(
+		ctx, conversation, "queued-2", histClock.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("reserve second queued turn: %v", err)
+	}
+	if selected.TurnID != "queued-2" || selected.Text != "second queued" {
+		t.Fatalf("reserved = %+v, want queued-2 with its durable text", selected)
+	}
+	if _, err := s.ReserveQueuedTurnForPromotion(
+		ctx, conversation, "queued-2", histClock.Add(2*time.Minute)); !errors.Is(err, store.ErrQueuedTurnNotAvailable) {
+		t.Fatalf("second reservation error = %v, want ErrQueuedTurnNotAvailable", err)
+	}
+
+	next, err := s.NextQueuedTurn(ctx, conversation)
+	if err != nil {
+		t.Fatalf("next queued turn: %v", err)
+	}
+	if next.TurnID != "queued-1" {
+		t.Fatalf("queue head = %q, want queued-1", next.TurnID)
+	}
+	if err := s.SettleTurnByID(ctx, "queued-1", domain.TurnStateCompleted, "", histClock); err != nil {
+		t.Fatalf("remove queue head: %v", err)
+	}
+	next, err = s.NextQueuedTurn(ctx, conversation)
+	if err != nil {
+		t.Fatalf("next queued turn behind reservation: %v", err)
+	}
+	if next.TurnID != "queued-3" {
+		t.Fatalf("queue behind reservation = %q, want queued-3", next.TurnID)
+	}
+
+	if err := s.ReleaseQueuedTurnPromotion(ctx, conversation, "queued-2"); err != nil {
+		t.Fatalf("release reservation: %v", err)
+	}
+	next, err = s.NextQueuedTurn(ctx, conversation)
+	if err != nil {
+		t.Fatalf("next queued turn after release: %v", err)
+	}
+	if next.TurnID != "queued-2" {
+		t.Fatalf("released queue head = %q, want queued-2 in its original order", next.TurnID)
 	}
 }
 

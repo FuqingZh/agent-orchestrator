@@ -15,17 +15,21 @@ import (
 )
 
 type fakeStore struct {
-	run       domain.ReviewRun
-	ok        bool
-	review    domain.Review
-	reviewOK  bool
-	batchRuns []domain.ReviewRun
-	prs       []domain.PullRequest
+	run                     domain.ReviewRun
+	ok                      bool
+	review                  domain.Review
+	reviewOK                bool
+	batchRuns               []domain.ReviewRun
+	prs                     []domain.PullRequest
+	prReviews               map[string][]domain.PullRequestReview
+	prComments              map[string][]domain.PullRequestComment
+	sessionAutoInjectReview *bool
 
 	updateCalls        int
 	agentSessionUpdate int
 	markCalls          int
 	markedIDs          []string
+	resolvedCommentIDs []string
 }
 
 func (f *fakeStore) GetReviewByID(_ context.Context, id string) (domain.Review, bool, error) {
@@ -56,7 +60,15 @@ func (f *fakeStore) GetReviewRun(_ context.Context, id string) (domain.ReviewRun
 	return domain.ReviewRun{}, false, nil
 }
 
-func (f *fakeStore) UpdateReviewRunResult(_ context.Context, id string, status domain.ReviewRunStatus, verdict domain.ReviewVerdict, body, githubReviewID string) (bool, error) {
+func (f *fakeStore) GetSession(_ context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
+	enabled := true
+	if f.sessionAutoInjectReview != nil {
+		enabled = *f.sessionAutoInjectReview
+	}
+	return domain.SessionRecord{ID: id, AutoInjectReview: enabled}, true, nil
+}
+
+func (f *fakeStore) UpdateReviewRunResult(_ context.Context, id string, status domain.ReviewRunStatus, verdict domain.ReviewVerdict, body, githubReviewID string, autoInjectReview bool) (bool, error) {
 	for i := range f.batchRuns {
 		if f.batchRuns[i].ID == id {
 			if f.batchRuns[i].Status != domain.ReviewRunRunning {
@@ -67,6 +79,7 @@ func (f *fakeStore) UpdateReviewRunResult(_ context.Context, id string, status d
 			f.batchRuns[i].Verdict = verdict
 			f.batchRuns[i].Body = body
 			f.batchRuns[i].GithubReviewID = githubReviewID
+			f.batchRuns[i].AutoInjectReview = autoInjectReview
 			if f.run.ID == id {
 				f.run = f.batchRuns[i]
 			}
@@ -81,6 +94,7 @@ func (f *fakeStore) UpdateReviewRunResult(_ context.Context, id string, status d
 	f.run.Verdict = verdict
 	f.run.Body = body
 	f.run.GithubReviewID = githubReviewID
+	f.run.AutoInjectReview = autoInjectReview
 	return true, nil
 }
 
@@ -112,6 +126,136 @@ func (f *fakeStore) ListReviewRunsByBatch(context.Context, domain.SessionID, str
 func (f *fakeStore) ListPRsBySession(context.Context, domain.SessionID) ([]domain.PullRequest, error) {
 	out := append([]domain.PullRequest(nil), f.prs...)
 	return out, nil
+}
+
+func (f *fakeStore) ListPRReviews(_ context.Context, prURL string) ([]domain.PullRequestReview, error) {
+	out := append([]domain.PullRequestReview(nil), f.prReviews[prURL]...)
+	return out, nil
+}
+
+func (f *fakeStore) ListPRComments(_ context.Context, prURL string) ([]domain.PullRequestComment, error) {
+	out := append([]domain.PullRequestComment(nil), f.prComments[prURL]...)
+	return out, nil
+}
+
+func (f *fakeStore) MarkPRCommentResolved(_ context.Context, prURL, commentID string) (bool, error) {
+	f.resolvedCommentIDs = append(f.resolvedCommentIDs, commentID)
+	comments := f.prComments[prURL]
+	for i := range comments {
+		if comments[i].ID == commentID {
+			comments[i].Resolved = true
+			f.prComments[prURL] = comments
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+type fakeReviewResolver struct {
+	request ports.SCMReviewResolveRequest
+	err     error
+}
+
+func (f *fakeReviewResolver) ResolveReviewThread(_ context.Context, request ports.SCMReviewResolveRequest) error {
+	f.request = request
+	return f.err
+}
+
+type fakeReviewRequester struct {
+	request ports.SCMReviewRequest
+	err     error
+}
+
+func (f *fakeReviewRequester) RequestReview(_ context.Context, request ports.SCMReviewRequest) error {
+	f.request = request
+	return f.err
+}
+
+func TestResolveReviewCommentResolvesTrackedThread(t *testing.T) {
+	prURL := "https://github.com/acme/widget/pull/7"
+	commentURL := "https://github.com/acme/widget/pull/7#discussion_r1"
+	store := &fakeStore{
+		prs: []domain.PullRequest{{URL: prURL, Number: 7, Provider: "github", Repo: "acme/widget"}},
+		prComments: map[string][]domain.PullRequestComment{
+			prURL: {{ThreadID: "thread-1", ID: "comment-1", URL: commentURL}},
+		},
+	}
+	resolver := &fakeReviewResolver{}
+	svc := New(nil, store, WithReviewResolver(resolver))
+
+	if err := svc.ResolveReviewComment(context.Background(), "mer-1", prURL, commentURL); err != nil {
+		t.Fatal(err)
+	}
+	if resolver.request.ThreadID != "thread-1" || resolver.request.PR.Number != 7 {
+		t.Fatalf("request = %#v", resolver.request)
+	}
+	if got := store.resolvedCommentIDs; len(got) != 1 || got[0] != "comment-1" {
+		t.Fatalf("resolved comment ids = %#v", got)
+	}
+	if !store.prComments[prURL][0].Resolved {
+		t.Fatalf("comment was not marked resolved: %#v", store.prComments[prURL][0])
+	}
+}
+
+func TestResolveReviewCommentDoesNotPersistWhenProviderFails(t *testing.T) {
+	prURL := "https://github.com/acme/widget/pull/7"
+	commentURL := "https://github.com/acme/widget/pull/7#discussion_r1"
+	store := &fakeStore{
+		prs: []domain.PullRequest{{URL: prURL, Number: 7, Provider: "github", Repo: "acme/widget"}},
+		prComments: map[string][]domain.PullRequestComment{
+			prURL: {{ThreadID: "thread-1", ID: "comment-1", URL: commentURL}},
+		},
+	}
+	resolver := &fakeReviewResolver{err: errors.New("provider down")}
+	svc := New(nil, store, WithReviewResolver(resolver))
+
+	if err := svc.ResolveReviewComment(context.Background(), "mer-1", prURL, commentURL); err == nil {
+		t.Fatal("ResolveReviewComment error = nil, want provider failure")
+	}
+	if len(store.resolvedCommentIDs) != 0 {
+		t.Fatalf("resolved comment ids = %#v, want none", store.resolvedCommentIDs)
+	}
+	if store.prComments[prURL][0].Resolved {
+		t.Fatalf("comment was marked resolved after provider failure")
+	}
+}
+
+func TestRequestRereviewRequestsReviewerForTrackedPR(t *testing.T) {
+	prURL := "https://github.com/acme/widget/pull/7"
+	store := &fakeStore{
+		prs: []domain.PullRequest{{
+			URL:      prURL,
+			Number:   7,
+			Provider: "github",
+			Host:     "github.com",
+			Repo:     "acme/widget",
+		}},
+		prReviews: map[string][]domain.PullRequestReview{
+			prURL: {{Author: "prateek"}},
+		},
+	}
+	requester := &fakeReviewRequester{}
+	svc := New(nil, store, WithReviewRequester(requester))
+
+	if err := svc.RequestRereview(context.Background(), "mer-1", prURL, "@prateek"); err != nil {
+		t.Fatal(err)
+	}
+	if requester.request.Reviewer != "prateek" || requester.request.PR.Number != 7 || requester.request.PR.Repo.Owner != "acme" || requester.request.PR.Repo.Name != "widget" {
+		t.Fatalf("request = %#v", requester.request)
+	}
+}
+
+func TestRequestRereviewRejectsUnknownReviewer(t *testing.T) {
+	prURL := "https://github.com/acme/widget/pull/7"
+	store := &fakeStore{
+		prs:       []domain.PullRequest{{URL: prURL, Number: 7, Provider: "github", Repo: "acme/widget"}},
+		prReviews: map[string][]domain.PullRequestReview{prURL: {{Author: "someone-else"}}},
+	}
+	svc := New(nil, store, WithReviewRequester(&fakeReviewRequester{}))
+
+	if err := svc.RequestRereview(context.Background(), "mer-1", prURL, "prateek"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("error = %v, want ErrInvalid", err)
+	}
 }
 
 type fakeReducer struct {
@@ -181,6 +325,38 @@ func TestApplyReviewActivitySignalRequiresExistingReviewSession(t *testing.T) {
 	err := svc.ApplyReviewActivitySignal(context.Background(), "missing-review", ActivitySignal{AgentSessionID: "native-1"})
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestSubmitSnapshotsDisabledPolicyAndNeverDeliversOnRetry(t *testing.T) {
+	disabled := false
+	st := &fakeStore{
+		ok:                      true,
+		sessionAutoInjectReview: &disabled,
+		run: domain.ReviewRun{
+			ID: "run-1", SessionID: "mer-1", BatchID: "batch-1", PRURL: "pr1", TargetSHA: "sha1", Status: domain.ReviewRunRunning,
+		},
+		prs: []domain.PullRequest{{URL: "pr1", HeadSHA: "sha1"}},
+	}
+	reducer := &fakeReducer{outcome: lifecycle.ReviewDeliverySent}
+	svc := New(nil, st, WithLifecycleReducer(reducer))
+
+	run, err := svc.Submit(context.Background(), "mer-1", "run-1", domain.VerdictChangesRequested, "fix it", "987")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != domain.ReviewRunComplete || run.AutoInjectReview || reducer.batchCalls != 0 || st.markCalls != 0 {
+		t.Fatalf("disabled review = %+v reducerCalls=%d markCalls=%d", run, reducer.batchCalls, st.markCalls)
+	}
+
+	enabled := true
+	st.sessionAutoInjectReview = &enabled
+	run, err = svc.Submit(context.Background(), "mer-1", "run-1", domain.VerdictChangesRequested, "fix it", "987")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != domain.ReviewRunComplete || run.AutoInjectReview || reducer.batchCalls != 0 || st.markCalls != 0 {
+		t.Fatalf("retry rewrote or delivered disabled review = %+v reducerCalls=%d markCalls=%d", run, reducer.batchCalls, st.markCalls)
 	}
 }
 
@@ -493,5 +669,169 @@ func TestReviewErrorKindClassifiesEngineSentinels(t *testing.T) {
 		if got := reviewErrorKind(c.err); got != c.want {
 			t.Errorf("%s: reviewErrorKind = %q, want %q", c.name, got, c.want)
 		}
+	}
+}
+
+// An automatic pass was previously invisible: only the manual Trigger emitted,
+// so auto-review could not be told apart from manual review anywhere
+// downstream even though the two answer different product questions.
+func TestTriggerReportsWhoStartedThePass(t *testing.T) {
+	cases := []struct {
+		name string
+		call func(*Service) error
+		want string
+	}{
+		{"manual", func(s *Service) error {
+			_, err := s.Trigger(context.Background(), "worker-1", "")
+			return err
+		}, "manual"},
+		{"auto", func(s *Service) error {
+			_, err := s.TriggerAuto(context.Background(), "worker-1", "claude-code")
+			return err
+		}, "auto"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			sink := &recordingSink{}
+			svc := New(nil, &fakeStore{}, WithTelemetry(sink))
+			svc.engineTrigger = func(
+				_ context.Context, _ domain.SessionID, _ domain.ReviewerHarness, _ domain.ReviewTriggerSource,
+			) (reviewcore.TriggerResult, error) {
+				return reviewcore.TriggerResult{
+					Run:         domain.ReviewRun{Harness: "claude-code"},
+					CreatedRuns: []domain.ReviewRun{{ID: "run-1"}},
+				}, nil
+			}
+			if err := c.call(svc); err != nil {
+				t.Fatalf("trigger: %v", err)
+			}
+			got := sink.named("ao.review.triggered")
+			if len(got) != 1 {
+				t.Fatalf("ao.review.triggered count = %d, want 1", len(got))
+			}
+			if got[0].Payload["trigger"] != c.want {
+				t.Fatalf("trigger = %#v, want %q", got[0].Payload["trigger"], c.want)
+			}
+			if got[0].Payload["reused"] != false {
+				t.Fatalf("reused = %#v, want false", got[0].Payload["reused"])
+			}
+		})
+	}
+}
+
+func TestTriggerFailureReportsWhichPassFailed(t *testing.T) {
+	sink := &recordingSink{}
+	svc := New(nil, &fakeStore{}, WithTelemetry(sink))
+	svc.engineTrigger = func(
+		_ context.Context, _ domain.SessionID, _ domain.ReviewerHarness, _ domain.ReviewTriggerSource,
+	) (reviewcore.TriggerResult, error) {
+		return reviewcore.TriggerResult{}, fmt.Errorf("%w: no PR", reviewcore.ErrInvalid)
+	}
+
+	if _, err := svc.TriggerAuto(context.Background(), "worker-1", "codex"); err == nil {
+		t.Fatal("TriggerAuto: want error")
+	}
+	got := sink.named("ao.review.trigger_failed")
+	if len(got) != 1 {
+		t.Fatalf("ao.review.trigger_failed count = %d, want 1", len(got))
+	}
+	if got[0].Payload["error_kind"] != "invalid" || got[0].Payload["trigger"] != "auto" {
+		t.Fatalf("payload = %#v, want error_kind=invalid trigger=auto", got[0].Payload)
+	}
+}
+
+// The submitted event has to carry enough to tell a shallow automatic approval
+// apart from a substantial manual changes-requested pass.
+func TestSubmitReportsPassShapeNotItsContents(t *testing.T) {
+	policyOff := false
+	store := &fakeStore{
+		ok: true,
+		run: domain.ReviewRun{
+			ID: "run-1", SessionID: "worker-1", Status: domain.ReviewRunRunning,
+			Harness: "codex", TriggerSource: domain.ReviewTriggerAuto, CreatedAt: time.Now().UTC(),
+		},
+		sessionAutoInjectReview: &policyOff,
+	}
+	sink := &recordingSink{}
+	svc := New(nil, store, WithTelemetry(sink))
+
+	body := "rename this symbol"
+	if _, err := svc.Submit(context.Background(), "worker-1", "run-1",
+		domain.VerdictChangesRequested, body, ""); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	p := sink.named("ao.review.submitted")[0].Payload
+	if p["trigger"] != string(domain.ReviewTriggerAuto) {
+		t.Fatalf("trigger = %#v, want auto", p["trigger"])
+	}
+	if p["body_bytes"] != len(body) {
+		t.Fatalf("body_bytes = %#v, want %d", p["body_bytes"], len(body))
+	}
+	if p["auto_inject"] != false {
+		t.Fatalf("auto_inject = %#v, want false for a session with the policy off", p["auto_inject"])
+	}
+}
+func TestReusedManualPassStaysATrigger(t *testing.T) {
+	sink := &recordingSink{}
+	svc := New(nil, &fakeStore{}, WithTelemetry(sink))
+	svc.engineTrigger = func(
+		_ context.Context, _ domain.SessionID, _ domain.ReviewerHarness, _ domain.ReviewTriggerSource,
+	) (reviewcore.TriggerResult, error) {
+		return reviewcore.TriggerResult{Run: domain.ReviewRun{Harness: "codex"}, CreatedRuns: nil}, nil
+	}
+
+	if _, err := svc.Trigger(context.Background(), "worker-1", ""); err != nil {
+		t.Fatalf("Trigger: %v", err)
+	}
+	got := sink.named("ao.review.triggered")
+	if len(got) != 1 {
+		t.Fatalf("ao.review.triggered count = %d, want 1", len(got))
+	}
+	if got[0].Payload["reused"] != true || got[0].Payload["trigger"] != "manual" {
+		t.Fatalf("payload = %#v, want reused=true trigger=manual", got[0].Payload)
+	}
+	if n := len(sink.events); n != 1 {
+		t.Fatalf("emitted %d events, want only the trigger for a manual reuse", n)
+	}
+}
+
+// Found by running the real coordinator against a real open PR: while a review
+// is running, the once-a-minute sweep calls TriggerAuto again and the engine
+// reports success with nothing created. Every sweep used to emit another
+// ao.review.triggered -- a six-minute review produced seven "triggers" for one
+// real pass, inflating the headline count and spending the per-name daily rate
+// limit that real triggers need. An automatic pass that did no work reports
+// nothing at all.
+func TestReusedOrSkippedAutoPassReportsNothing(t *testing.T) {
+	cases := []struct {
+		name   string
+		result reviewcore.TriggerResult
+	}{
+		{"reused: a reviewer is already running", reviewcore.TriggerResult{
+			Run: domain.ReviewRun{Harness: "claude-code"}, CreatedRuns: nil,
+		}},
+		{"skipped: the session changed under the coordinator", reviewcore.TriggerResult{
+			SkipReason: "worker_active",
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			sink := &recordingSink{}
+			svc := New(nil, &fakeStore{}, WithTelemetry(sink))
+			svc.engineTrigger = func(
+				_ context.Context, _ domain.SessionID, _ domain.ReviewerHarness, _ domain.ReviewTriggerSource,
+			) (reviewcore.TriggerResult, error) {
+				return c.result, nil
+			}
+
+			for i := 0; i < 6; i++ {
+				if _, err := svc.TriggerAuto(context.Background(), "worker-1", "claude-code"); err != nil {
+					t.Fatalf("TriggerAuto %d: %v", i, err)
+				}
+			}
+			if got := len(sink.events); got != 0 {
+				t.Fatalf("emitted %d event(s) for six no-op automatic sweeps: %#v", got, sink.events)
+			}
+		})
 	}
 }

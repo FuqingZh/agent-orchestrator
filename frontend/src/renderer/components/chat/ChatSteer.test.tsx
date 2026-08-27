@@ -1,9 +1,10 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ChatComposer } from "./ChatComposer";
 import { ChatWorkspace } from "./ChatWorkspace";
 import { chatFixture } from "../../lib/chat-fixture";
+import { typeInLexicalEditor } from "../../test/lexical";
 
 // Steering sends guidance INTO the running turn instead of queueing behind it. The
 // thing these tests protect is that the choice is legible: Enter changing meaning
@@ -16,15 +17,11 @@ describe("ChatComposer steering", () => {
 		);
 	}
 
-	it("names both destinations while a turn is running", () => {
+	it("shows delivery indicators while a turn is running", () => {
 		composer();
-		expect(screen.getByRole("button", { name: "Steer this turn" })).toBeInTheDocument();
-		expect(screen.getByRole("button", { name: "Queue for next" })).toBeInTheDocument();
-	});
-
-	it("defaults Enter to the durable queue path used by ao send", () => {
-		composer();
-		expect(screen.getByText("Enter to queue")).toBeInTheDocument();
+		const delivery = screen.getByRole("group", { name: /where this message goes/i });
+		expect(within(delivery).getByText("Queue")).toBeInTheDocument();
+		expect(within(delivery).getByText("Steer")).toBeInTheDocument();
 	});
 
 	it("queues by default while a turn is running", async () => {
@@ -32,67 +29,10 @@ describe("ChatComposer steering", () => {
 		const onSend = vi.fn();
 		composer({ onSteer, onSend });
 
-		await userEvent.type(screen.getByRole("combobox"), "use the unit tests only{Enter}");
+		await typeInLexicalEditor(screen.getByRole("combobox"), "use the unit tests only");
+		await userEvent.keyboard("{Enter}");
 		expect(onSend).toHaveBeenCalledWith("use the unit tests only");
 		expect(onSteer).not.toHaveBeenCalled();
-	});
-
-	it("steers once the user explicitly picks that", async () => {
-		const onSteer = vi.fn().mockResolvedValue(undefined);
-		const onSend = vi.fn();
-		composer({ onSteer, onSend });
-
-		await userEvent.click(screen.getByRole("button", { name: "Steer this turn" }));
-		expect(screen.getByText("Enter to steer")).toBeInTheDocument();
-
-		await userEvent.type(screen.getByRole("combobox"), "and then ship it{Enter}");
-		expect(onSteer).toHaveBeenCalledWith("and then ship it");
-		expect(onSend).not.toHaveBeenCalled();
-	});
-
-	it("marks the armed destination for assistive tech", async () => {
-		composer();
-		expect(screen.getByRole("button", { name: "Queue for next" })).toHaveAttribute(
-			"aria-pressed",
-			"true",
-		);
-		await userEvent.click(screen.getByRole("button", { name: "Steer this turn" }));
-		expect(screen.getByRole("button", { name: "Steer this turn" })).toHaveAttribute(
-			"aria-pressed",
-			"true",
-		);
-	});
-
-	it("clears the composer only once the provider has taken the guidance", async () => {
-		let settle = () => {};
-		const onSteer = vi.fn(
-			() =>
-				new Promise<void>((resolve) => {
-					settle = resolve;
-				}),
-		);
-		composer({ onSteer });
-
-		const field = screen.getByRole("combobox");
-		await userEvent.click(screen.getByRole("button", { name: "Steer this turn" }));
-		await userEvent.type(field, "stop after the tests{Enter}");
-		// Still in the box: the turn is already running, so a refusal is a real
-		// possibility and clearing early would lose what the user typed.
-		expect(field).toHaveValue("stop after the tests");
-		settle();
-	});
-
-	it("keeps the text when the steer is refused", async () => {
-		const onSteer = vi.fn().mockRejectedValue(new Error("not steerable"));
-		composer({ onSteer });
-		const field = screen.getByRole("combobox");
-		await userEvent.click(screen.getByRole("button", { name: "Steer this turn" }));
-		await userEvent.type(field, "actually, skip it{Enter}");
-		expect(field).toHaveValue("actually, skip it");
-		expect(screen.getByRole("button", { name: "Queue for next" })).toHaveAttribute(
-			"aria-pressed",
-			"true",
-		);
 	});
 
 	it("reports the daemon's refusal without a second message of its own", () => {
@@ -100,36 +40,103 @@ describe("ChatComposer steering", () => {
 		expect(screen.getByRole("status")).toHaveTextContent(/compaction turn is running/);
 	});
 
-	// Claude answers CHAT_STEER_UNSUPPORTED. A control that only ever fails is worse
-	// than none, so the surface withdraws it rather than disabling it.
-	it("offers nothing when the harness cannot steer", () => {
+	it("hides delivery indicators when the harness cannot steer", () => {
 		composer({ onSteer: undefined, canSteer: false });
-		expect(screen.queryByRole("button", { name: "Steer this turn" })).not.toBeInTheDocument();
-		expect(screen.getByText("Enter to queue")).toBeInTheDocument();
+		expect(screen.queryByText("Steer")).not.toBeInTheDocument();
 	});
 
-	it("offers nothing when no turn is in flight to steer", () => {
+	it("hides delivery indicators when no turn is in flight", () => {
 		composer({ canSteer: false, willQueue: false });
-		expect(screen.queryByRole("button", { name: "Steer this turn" })).not.toBeInTheDocument();
-		expect(screen.getByText("Enter to send")).toBeInTheDocument();
+		expect(screen.queryByText("Steer")).not.toBeInTheDocument();
 	});
 });
 
 describe("ChatWorkspace steering", () => {
-	it("offers steering only into a turn the provider is actually running", () => {
-		render(<ChatWorkspace snapshot={chatFixture} onSteer={vi.fn()} />);
-		// The live fixture is mid-turn.
-		expect(screen.getByRole("button", { name: "Steer this turn" })).toBeInTheDocument();
+	function withQueuedMessages() {
+		return {
+			...chatFixture,
+			turns: [
+				...chatFixture.turns,
+				{ id: "queued-1", state: "queued" as const, requestedAt: "2026-08-11T10:01:00Z" },
+				{ id: "queued-2", state: "queued" as const, requestedAt: "2026-08-11T10:02:00Z" },
+			],
+			items: [
+				...chatFixture.items,
+				{
+					kind: "message" as const,
+					id: "queued-message-1",
+					turnId: "queued-1",
+					sequence: 100,
+					revision: 0,
+					role: "user" as const,
+					origin: "human" as const,
+					text: "first queued",
+					streaming: false,
+					createdAt: "2026-08-11T10:01:00Z",
+				},
+				{
+					kind: "message" as const,
+					id: "queued-message-2",
+					turnId: "queued-2",
+					sequence: 101,
+					revision: 0,
+					role: "user" as const,
+					origin: "human" as const,
+					text: "second queued",
+					streaming: false,
+					createdAt: "2026-08-11T10:02:00Z",
+				},
+			],
+		};
+	}
+
+	it("docks queued messages above the composer", () => {
+		render(
+			<ChatWorkspace
+				snapshot={withQueuedMessages()}
+				onSteer={vi.fn()}
+			/>,
+		);
+		const dock = screen.getByTestId("queued-message-dock");
+		expect(within(dock).getByText("first queued")).toBeVisible();
+		expect(within(dock).getByText("second queued")).toBeVisible();
 	});
 
-	it("does not offer steering on a settled conversation", () => {
+	it("keeps queued messages docked after the conversation branches", () => {
+		render(
+			<ChatWorkspace
+				snapshot={{ ...withQueuedMessages(), branchedFromEarlierMessage: true }}
+				onSteer={vi.fn()}
+			/>,
+		);
+
+		const dock = screen.getByTestId("queued-message-dock");
+		expect(within(dock).getByText("first queued")).toBeVisible();
+		expect(within(dock).getByText("second queued")).toBeVisible();
+	});
+
+	it("shows the delivery indicator only for a running turn without a pending approval", () => {
+		const snapshot = {
+			...chatFixture,
+			items: chatFixture.items.filter(
+				(item) =>
+					!(item.kind === "activity" && item.activityKind === "approval" && item.status === "pending"),
+			),
+		};
+		render(<ChatWorkspace snapshot={snapshot} onSteer={vi.fn()} />);
+		expect(screen.getByText("Steer")).toBeInTheDocument();
+		expect(screen.getByText("Queue")).toBeInTheDocument();
+	});
+
+	it("does not show delivery indicator on a settled conversation", () => {
 		render(
 			<ChatWorkspace
 				snapshot={{ ...chatFixture, turns: chatFixture.turns.map((t) => ({ ...t, state: "completed" as const })) }}
 				onSteer={vi.fn()}
 			/>,
 		);
-		expect(screen.queryByRole("button", { name: "Steer this turn" })).not.toBeInTheDocument();
+		expect(screen.queryByText("Steer")).not.toBeInTheDocument();
+		expect(screen.queryByTestId("queued-message-dock")).not.toBeInTheDocument();
 	});
 
 	// A queued turn has not reached the provider, so there is nothing to steer.
@@ -151,5 +158,32 @@ describe("ChatWorkspace steering", () => {
 	it("renders a landed steer as the user's own words", () => {
 		render(<ChatWorkspace snapshot={chatFixture} />);
 		expect(screen.getByText(/Steered into the running turn/)).toBeInTheDocument();
+	});
+
+	it("renders every promoted steer content block on the running turn", () => {
+		const snapshot = {
+			...chatFixture,
+			items: chatFixture.items.map((item) =>
+				item.kind === "activity" && item.id === "a-steer-1"
+					? {
+							...item,
+							detail: {
+								...item.detail,
+								content: [
+									{ type: "image", data: "aGVsbG8=", mimeType: "image/png" },
+									{ type: "resource_link", name: "reference.md", uri: "file:///reference.md" },
+									{ type: "resource", name: "notes.md", uri: "file:///notes.md", text: "details" },
+								],
+							},
+						}
+					: item,
+			),
+		};
+		render(<ChatWorkspace snapshot={snapshot} />);
+		const image = screen.getByRole("img", { name: "Steered attachment 1" });
+		expect(image).toHaveAttribute("src", "data:image/png;base64,aGVsbG8=");
+		const attachments = screen.getByRole("list", { name: "Steered attachments" });
+		expect(within(attachments).getByTitle("file:///reference.md")).toHaveTextContent("reference.md");
+		expect(within(attachments).getByTitle("file:///notes.md")).toHaveTextContent("notes.md");
 	});
 });

@@ -14,7 +14,7 @@
 export type SessionMode = "chat" | "tui";
 
 /** One request and the agent work that followed it. */
-export type TurnState = "queued" | "running" | "completed" | "interrupted" | "failed";
+export type TurnState = "queued" | "running" | "completed" | "recovered" | "interrupted" | "failed";
 
 export type MessageRole = "user" | "assistant";
 
@@ -47,9 +47,17 @@ export type ActivityKind =
 
 /**
  * `cancelled` means the enclosing turn stopped before the provider completed the
- * item. It is intentionally distinct from `failed`: the user stopped the work.
+ * item. `recovered` means replay proved the item is historical but carried no
+ * portable outcome. Both are intentionally distinct from `failed`.
  */
-export type ActivityStatus = "running" | "completed" | "failed" | "cancelled" | "pending" | "resolved";
+export type ActivityStatus =
+	| "running"
+	| "completed"
+	| "recovered"
+	| "failed"
+	| "cancelled"
+	| "pending"
+	| "resolved";
 
 /**
  * Delivery state for a message AO sent. `uncertain` is deliberately not merged
@@ -90,6 +98,10 @@ export interface ConversationTurn {
 	 */
 	rolledBack?: boolean;
 	providerTurnId?: string;
+	/** Failed source whose durable prompt created this retry attempt. */
+	retryOfTurnId?: string;
+	/** A retry attempt exists, even if that child is outside the active branch. */
+	hasRetryAttempt?: boolean;
 	errorMessage?: string;
 	requestedAt: string;
 	startedAt?: string;
@@ -122,6 +134,14 @@ export interface TurnDiff {
 	truncated?: boolean;
 }
 
+/** Lightweight, durable prompt content retained when a human message is edited. */
+export interface ConversationContentSummary {
+	type: string;
+	mimeType?: string;
+	uri?: string;
+	name?: string;
+}
+
 export interface ConversationMessage {
 	kind: "message";
 	id: string;
@@ -133,6 +153,10 @@ export interface ConversationMessage {
 	role: MessageRole;
 	origin: MessageOrigin;
 	text: string;
+	/** Server-authoritative prompt blocks, with heavy image/resource payloads removed. */
+	content?: ConversationContentSummary[];
+	/** False when the original prompt content cannot be reproduced safely. */
+	editAvailable?: boolean;
 	/** True while more deltas are expected. */
 	streaming: boolean;
 	delivery?: DeliveryState;
@@ -141,11 +165,35 @@ export interface ConversationMessage {
 	createdAt: string;
 }
 
+export interface ConversationBranchPoint {
+	turnId: string;
+	position: number;
+	total: number;
+	previousBranchId?: string;
+	nextBranchId?: string;
+}
+
 /** One choice the provider says is valid for a pending request. */
 export interface DecisionOption {
 	/** e.g. "accept", "acceptForSession", "acceptWithExecpolicyAmendment". */
 	id: string;
 	label: string;
+	/** Provider-neutral consent meaning; IDs and labels may be opaque or localized. */
+	kind?: "allow_once" | "allow_always" | "reject_once" | "reject_always";
+}
+
+/** Provider context retained before and after a human approval decision. */
+export interface ApprovalDetail {
+	/** The provider request shape, used to choose command or file-change copy. */
+	method?: string;
+	/** The provider decision id AO successfully returned. */
+	decision?: string;
+	/** Present when another connected client resolved the request. */
+	resolvedBy?: string;
+	/** The normalized activity the provider wants permission to perform. */
+	subjectKind?: ActivityKind;
+	/** ACP's tool category, retained for diagnostics and forward compatibility. */
+	toolKind?: string;
 }
 
 export interface CommandDetail {
@@ -165,8 +213,7 @@ export interface CommandDetail {
 	output?: string;
 	/**
 	 * Provider output aggregation was observed to drop leading bytes even on tiny
-	 * commands, so this is display data and the UI says so rather than presenting
-	 * it as the record of what ran.
+	 * commands, so this display data is not an authoritative record of what ran.
 	 *
 	 * Set for BOTH output sources. Measured on codex-cli 0.146.0: a command
 	 * printing tick-1..tick-8 lost tick-1 from the delta stream and from the
@@ -179,8 +226,7 @@ export interface CommandDetail {
 	 * `stream` is accumulated output deltas: it exists while the command is still
 	 * running, and it is the only source for a command that never completes.
 	 * `aggregate` is the provider's own roll-up, which only appears on completion
-	 * and is all a fast command produces. Both are partial, for different reasons,
-	 * which is why the UI names the reason instead of hedging identically.
+	 * and is all a fast command produces.
 	 */
 	outputSource?: "stream" | "aggregate";
 	/** Accumulation stopped at the daemon's cap; the command printed more. */
@@ -326,6 +372,15 @@ export interface SystemEventDetail {
 	/** steer: the user's own words, delivered into a turn already running. */
 	origin?: string;
 	clientMessageId?: string;
+	/** steer: complete provider-neutral content copied from a promoted queue item. */
+	content?: Array<{
+		type: string;
+		data?: string;
+		mimeType?: string;
+		uri?: string;
+		name?: string;
+		text?: string;
+	}>;
 }
 
 /** A `plan` activity's payload, which is the same plan the turn carries. */
@@ -427,6 +482,7 @@ export interface ConversationActivity {
 	 * something a provider may not report.
 	 */
 	detail?: CommandDetail &
+		ApprovalDetail &
 		FileChangeDetail &
 		UsageDetail &
 		CompactionDetail &
@@ -636,6 +692,9 @@ export interface ConversationSnapshot {
 	latestSequence: number;
 	oldestSequence: number;
 	hasMoreBefore: boolean;
+	activeBranchId?: string;
+	branchedFromEarlierMessage?: boolean;
+	branchPoints?: ConversationBranchPoint[];
 	/** What the next turn will be sent with. Daemon-owned, so it survives a
 	 *  restart and applies to turns AO dispatches on the user's behalf. */
 	settings: TurnSettings;

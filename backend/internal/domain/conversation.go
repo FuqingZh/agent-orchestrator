@@ -35,15 +35,25 @@ const (
 	ConversationScopeProject ConversationScope = "project"
 )
 
+// ConversationContextResetProviderItemID returns the durable identity of the
+// hidden activity that separates a fresh project orchestrator context from the
+// project conversation history that came before it.
+func ConversationContextResetProviderItemID(session SessionID) string {
+	return "ao-context-reset:" + string(session)
+}
+
 // TurnState is the lifecycle of one request and the agent work that follows it.
 type TurnState string
 
 // Turn states. Interrupted is distinct from failed: the provider reports it as
 // its own terminal status when a turn is cancelled, and AO must not relabel it.
+// Recovered means history proved the turn is no longer live but did not carry a
+// portable provider outcome; it is terminal without claiming success or failure.
 const (
 	TurnStateQueued      TurnState = "queued"
 	TurnStateRunning     TurnState = "running"
 	TurnStateCompleted   TurnState = "completed"
+	TurnStateRecovered   TurnState = "recovered"
 	TurnStateInterrupted TurnState = "interrupted"
 	TurnStateFailed      TurnState = "failed"
 )
@@ -51,7 +61,7 @@ const (
 // Terminal reports whether no further work is expected on the turn.
 func (s TurnState) Terminal() bool {
 	switch s {
-	case TurnStateCompleted, TurnStateInterrupted, TurnStateFailed:
+	case TurnStateCompleted, TurnStateRecovered, TurnStateInterrupted, TurnStateFailed:
 		return true
 	default:
 		return false
@@ -123,6 +133,9 @@ type ActivityStatus string
 const (
 	ActivityStatusRunning   ActivityStatus = "running"
 	ActivityStatusCompleted ActivityStatus = "completed"
+	// ActivityStatusRecovered means replay proved the activity is historical,
+	// but the provider supplied no portable success/failure outcome.
+	ActivityStatusRecovered ActivityStatus = "recovered"
 	ActivityStatusFailed    ActivityStatus = "failed"
 	ActivityStatusCancelled ActivityStatus = "cancelled"
 	ActivityStatusPending   ActivityStatus = "pending"
@@ -138,6 +151,10 @@ type ConversationRecord struct {
 	// on clean replacement while the conversation identity remains stable.
 	ProjectID ProjectID `json:"projectId"`
 	SessionID SessionID `json:"sessionId,omitempty"`
+	// ActiveBranchID identifies the one provider-thread lineage the session may
+	// write. Sibling branches remain durable and are selected by moving this head;
+	// display status is still derived independently at read time.
+	ActiveBranchID string `json:"activeBranchId,omitempty"`
 	// LatestSequence is the highest sequence handed out in this conversation.
 	// New messages and activities take LatestSequence+1 under the same
 	// transaction that bumps it, so ordering has a single writer.
@@ -181,6 +198,48 @@ type ConversationRecord struct {
 	AppliedTitle string    `json:"-"`
 	CreatedAt    time.Time `json:"createdAt"`
 	UpdatedAt    time.Time `json:"updatedAt"`
+}
+
+// ConversationBranch is one durable provider-thread lineage node.
+type ConversationBranch struct {
+	ID                     string    `json:"id"`
+	ConversationID         string    `json:"conversationId"`
+	SessionID              SessionID `json:"sessionId"`
+	ProviderConversationID string    `json:"-"`
+	// ProviderScopeID is the root created for one provider ownership epoch. Agent
+	// switches start a new scope while keeping older AO history visible.
+	ProviderScopeID   string    `json:"-"`
+	ParentBranchID    string    `json:"parentBranchId,omitempty"`
+	ForkAfterTurnID   string    `json:"forkAfterTurnId,omitempty"`
+	ReplacedTurnID    string    `json:"replacedTurnId,omitempty"`
+	ReplacementTurnID string    `json:"replacementTurnId,omitempty"`
+	ForkAfterSequence int64     `json:"-"`
+	Active            bool      `json:"active"`
+	CreatedAt         time.Time `json:"createdAt"`
+}
+
+// ConversationBranchPoint describes the sibling continuations available at one
+// human prompt. Position is one-based; previous and next deliberately do not
+// wrap so a client can disable the corresponding edge control.
+type ConversationBranchPoint struct {
+	TurnID           string `json:"turnId"`
+	Position         int    `json:"position"`
+	Total            int    `json:"total"`
+	PreviousBranchID string `json:"previousBranchId,omitempty"`
+	NextBranchID     string `json:"nextBranchId,omitempty"`
+}
+
+// ConversationEditAnchor is the immutable source material needed to fork
+// immediately before one human prompt. The sequence cutoff applies uniformly to
+// every branch-owned timeline table.
+type ConversationEditAnchor struct {
+	ConversationID              string
+	SourceBranchID              string
+	ReplacedTurnID              string
+	PreviousProviderTurnID      string
+	ForkAfterSequence           int64
+	OriginalDeliveryContentJSON string
+	RetryActiveBranch           bool
 }
 
 // ConversationUsage is the conversation's token position.
@@ -381,13 +440,22 @@ type ConversationSettings struct {
 type ConversationTurn struct {
 	ID             string `json:"id"`
 	ConversationID string `json:"conversationId"`
+	// BranchID is durable provider-lineage metadata used to keep opaque turn ids
+	// inside the provider ownership epoch that created them.
+	BranchID string `json:"-"`
 	// HandledBySessionID is the AO session whose controller ran the turn. For a
 	// project-scoped conversation this changes when the orchestrator is
 	// replaced; the conversation identity does not.
 	HandledBySessionID SessionID `json:"handledBySessionId"`
 	// ProviderTurnID correlates back to the provider's own turn. Opaque.
-	ProviderTurnID string    `json:"providerTurnId,omitempty"`
-	State          TurnState `json:"state"`
+	ProviderTurnID string `json:"providerTurnId,omitempty"`
+	// RetryOfTurnID is the failed source whose durable prompt created this turn.
+	// It remains present after rollback so the source cannot offer a dead action.
+	RetryOfTurnID string `json:"retryOfTurnId,omitempty"`
+	// HasRetryAttempt is a snapshot-only fact derived from every durable retry
+	// relation, including attempts outside the active provider branch.
+	HasRetryAttempt bool      `json:"hasRetryAttempt,omitempty"`
+	State           TurnState `json:"state"`
 	// ErrorMessage is set for failed turns. Interrupted turns are not errors.
 	ErrorMessage string     `json:"errorMessage,omitempty"`
 	RequestedAt  time.Time  `json:"requestedAt"`
@@ -465,6 +533,16 @@ type QueuedTurn struct {
 	// DeliveryContentJSON carries provider-neutral native prompt blocks through
 	// the durable queue. It is not rendered and never contains provider DTOs.
 	DeliveryContentJSON string
+}
+
+// RetryPrompt is the durable human-authored content of a failed turn that may
+// be dispatched again. Unlike QueuedTurn, its source was already sent and
+// settled; ActiveLineage says whether it still belongs to the visible branch.
+type RetryPrompt struct {
+	Text                string
+	Origin              MessageOrigin
+	DeliveryContentJSON string
+	ActiveLineage       bool
 }
 
 // ConversationMessage is one readable block of text.
@@ -554,3 +632,6 @@ var ErrNoQueuedTurn = errors.New("no queued turn")
 // named against. It lives here rather than in the storage layer so a controller and
 // an HTTP handler can both recognize it without importing SQLite.
 var ErrNoConversationTurn = errors.New("conversation turn not found")
+
+// ErrNoConversationBranch reports a branch id outside the named conversation.
+var ErrNoConversationBranch = errors.New("conversation branch not found")

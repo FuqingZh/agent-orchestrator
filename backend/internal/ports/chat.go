@@ -3,6 +3,7 @@ package ports
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
@@ -56,7 +57,35 @@ var (
 	// ErrChatConfigOptionInvalid means a client named an unknown option, sent the
 	// wrong value type, or selected a value the provider did not advertise.
 	ErrChatConfigOptionInvalid = errors.New("chat config option value is invalid")
+	// ErrChatPermissionModeUnsupported means the requested AO approval policy has
+	// no enforced mapping in this provider. Drivers must return it instead of
+	// silently running with a different permission policy.
+	ErrChatPermissionModeUnsupported = errors.New("chat permission mode is unsupported")
+	// ErrChatHistoryUnsettled means the native conversation history is not safe
+	// to project as complete. Only a ChatHistoryRefresher promises that another
+	// provider observation may make progress; rereading a snapshot need not.
+	ErrChatHistoryUnsettled = errors.New("chat conversation history is not settled")
+	// ErrChatHistoryUnavailable means the provider can resume its model context
+	// but cannot replay that context as typed history. ACP session/resume has this
+	// property; session/load is required when a caller needs a transcript replay.
+	ErrChatHistoryUnavailable = errors.New("chat conversation history replay is unavailable")
 )
+
+// ChatCapabilityError reports why a harness cannot satisfy one session's Chat
+// admission policy. It unwraps to ErrChatUnsupported so existing callers keep
+// their stable error code while typed clients can render a safe recovery action
+// without parsing the message.
+type ChatCapabilityError struct {
+	Harness                domain.AgentHarness
+	Missing                []ChatCapability
+	AllowedPermissionModes []PermissionMode
+}
+
+func (e *ChatCapabilityError) Error() string {
+	return fmt.Sprintf("%s: %s lacks %v", ErrChatUnsupported, e.Harness, e.Missing)
+}
+
+func (e *ChatCapabilityError) Unwrap() error { return ErrChatUnsupported }
 
 // ChatCapability names something a driver may or may not be able to do. AO gates
 // features on these rather than on the harness name.
@@ -106,6 +135,9 @@ const (
 	// ChatCapabilityEmbeddedContext means the provider accepts embedded resources
 	// (for example the contents selected through an @ mention) in a prompt.
 	ChatCapabilityEmbeddedContext ChatCapability = "embedded_context"
+	// ChatCapabilityResourceLinks means the provider preserves URI/name resource
+	// links as native prompt content rather than silently reducing them to text.
+	ChatCapabilityResourceLinks ChatCapability = "resource_links"
 	// ChatCapabilityElicitation means the provider can stop a turn to request a
 	// structured form or an explicitly-consented external URL interaction.
 	ChatCapabilityElicitation ChatCapability = "elicitation"
@@ -148,6 +180,23 @@ func MissingProductionCapabilities(caps ChatCapabilities) []ChatCapability {
 	return missing
 }
 
+// MissingCapabilitiesForPermissions applies the production floor for a
+// specific session permission mode. An explicit bypass-permissions choice does
+// not require an approval channel because the user has opted out of approvals.
+func MissingCapabilitiesForPermissions(caps ChatCapabilities, permissions PermissionMode) []ChatCapability {
+	missing := MissingProductionCapabilities(caps)
+	if NormalizePermissionMode(permissions) != PermissionModeBypassPermissions {
+		return missing
+	}
+	out := missing[:0]
+	for _, capability := range missing {
+		if capability != ChatCapabilityApprovals {
+			out = append(out, capability)
+		}
+	}
+	return out
+}
+
 // ChatStartConfig is what a driver needs to open a new provider conversation.
 type ChatStartConfig struct {
 	SessionID domain.SessionID
@@ -185,7 +234,9 @@ type ChatResumeConfig struct {
 	DataDir                string
 	WorkspacePath          string
 	Env                    map[string]string
-	Permissions            PermissionMode
+	// Model is optional; empty keeps the provider conversation's current model.
+	Model       string
+	Permissions PermissionMode
 	// SystemPrompt is recomputed by the session manager on restore and reapplied
 	// to the provider process. It is not persisted in the conversation transcript.
 	SystemPrompt          string
@@ -480,9 +531,10 @@ type (
 		Rollback(ctx context.Context, providerTurnID string) error
 	}
 	// ChatForker branches a conversation, so an alternative approach can be tried
-	// without destroying the original.
+	// without destroying the original. A nil anchor copies the whole thread; a
+	// non-nil provider turn id copies through that turn, inclusive.
 	ChatForker interface {
-		Fork(ctx context.Context) (providerConversationID string, err error)
+		Fork(ctx context.Context, lastProviderTurnID *string) (providerConversationID string, err error)
 	}
 	// ChatRenamer sets or reads a human title the provider derived for the thread.
 	ChatRenamer interface {
@@ -535,10 +587,25 @@ type ChatDecisionOption struct {
 	ID string
 	// Label is a human-readable form when the provider supplies one.
 	Label string
+	// Kind is the provider-neutral consent meaning. Provider IDs and labels may
+	// be opaque or localized, so clients must not infer approval semantics from
+	// either one.
+	Kind ChatDecisionKind
 	// Raw is the provider's own encoding, preserved so a structured decision
 	// (one carrying a policy amendment, say) can be echoed back exactly.
 	Raw []byte
 }
+
+// ChatDecisionKind is the semantic effect of a provider-owned decision.
+type ChatDecisionKind string
+
+// Provider-neutral decision kinds exposed to chat clients.
+const (
+	ChatDecisionAllowOnce    ChatDecisionKind = "allow_once"
+	ChatDecisionAllowAlways  ChatDecisionKind = "allow_always"
+	ChatDecisionRejectOnce   ChatDecisionKind = "reject_once"
+	ChatDecisionRejectAlways ChatDecisionKind = "reject_always"
+)
 
 // ChatDecision is the answer to a pending request.
 type ChatDecision struct {
@@ -711,6 +778,11 @@ type ChatEvent struct {
 
 	// ProviderTurnID is set on every event that belongs to a turn.
 	ProviderTurnID string
+	// ProviderConversationID identifies the native thread/session the event came
+	// from. It may differ from ChatConversation.ProviderConversationID for nested
+	// agent work. Empty preserves compatibility with providers whose protocol has
+	// no nested-conversation identity.
+	ProviderConversationID string
 	// ProviderItemID identifies the message or activity being reported.
 	ProviderItemID string
 	// ClientMessageID is the provider-carried idempotency key for a recovered user
@@ -827,6 +899,15 @@ type ChatConversation interface {
 // into the Chat service.
 type ChatHistoryReader interface {
 	ReadHistory(ctx context.Context) ([]ChatEvent, error)
+}
+
+// ChatHistoryRefresher refines ChatHistoryReader for a provider that can make a
+// new authoritative history observation. RefreshHistory must perform provider
+// I/O or wait for a real provider signal; returning the previous capture does not
+// qualify. Callers may use it for bounded convergence after an unsettled read.
+type ChatHistoryRefresher interface {
+	ChatHistoryReader
+	RefreshHistory(ctx context.Context) ([]ChatEvent, error)
 }
 
 // ChatDriverRegistry resolves the driver for a harness.

@@ -34,6 +34,20 @@ var ErrConversationNotFound = domain.ErrNoConversation
 // draining, not a failure.
 var ErrNoQueuedTurn = domain.ErrNoQueuedTurn
 
+// ErrQueuedTurnNotAvailable means the selected turn cannot be reserved: it is
+// absent from this conversation, no longer queued, or another promotion already
+// owns it. The caller must not contact the provider after this outcome.
+var ErrQueuedTurnNotAvailable = errors.New("queued turn is not available for promotion")
+
+type conversationCreateOptions struct {
+	id           string
+	scope        domain.ConversationScope
+	project      domain.ProjectID
+	session      domain.SessionID
+	contextReset *domain.ConversationActivity
+	now          time.Time
+}
+
 // CreateConversation opens a worker's session-scoped conversation or rebinds an
 // orchestrator's project-scoped narrative to its current session. Returning the
 // existing row makes controller restart and clean orchestrator replacement
@@ -46,57 +60,440 @@ func (s *Store) CreateConversation(
 	session domain.SessionID,
 	now time.Time,
 ) (domain.ConversationRecord, error) {
+	return s.createConversation(ctx, conversationCreateOptions{
+		id:      id,
+		scope:   scope,
+		project: project,
+		session: session,
+		now:     now,
+	})
+}
+
+// CreateProjectConversationWithContextReset rebinds an existing project
+// conversation and records the fresh-context boundary in the same transaction.
+// The boundary is written before provider startup so paged readers never expose
+// the previous orchestrator's rows under the replacement session.
+func (s *Store) CreateProjectConversationWithContextReset(
+	ctx context.Context,
+	id string,
+	project domain.ProjectID,
+	session domain.SessionID,
+	reset domain.ConversationActivity,
+	now time.Time,
+) (domain.ConversationRecord, error) {
+	return s.createConversation(ctx, conversationCreateOptions{
+		id:           id,
+		scope:        domain.ConversationScopeProject,
+		project:      project,
+		session:      session,
+		contextReset: &reset,
+		now:          now,
+	})
+}
+
+func (s *Store) createConversation(
+	ctx context.Context,
+	options conversationCreateOptions,
+) (domain.ConversationRecord, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
+	scope := options.scope
 	if scope == domain.ConversationScopeProject {
-		if existing, err := s.qw.SelectProjectConversation(ctx, project); err == nil {
-			if err := s.qw.BindProjectConversationSession(ctx, gen.BindProjectConversationSessionParams{
-				CurrentSessionID: &session,
-				UpdatedAt:        now,
-				ID:               existing.ID,
-			}); err != nil {
-				return domain.ConversationRecord{}, fmt.Errorf("bind project conversation %s to %s: %w", existing.ID, session, err)
+		if existing, err := s.qw.SelectProjectConversation(ctx, options.project); err == nil {
+			transactionName := "rebind project conversation"
+			if options.contextReset != nil {
+				transactionName += " with reset"
 			}
-			existing.CurrentSessionID = &session
-			existing.UpdatedAt = now
+			err = s.inTx(ctx, transactionName, func(q *gen.Queries) error {
+				if err := q.BindProjectConversationSession(ctx, gen.BindProjectConversationSessionParams{
+					CurrentSessionID: &options.session,
+					UpdatedAt:        options.now,
+					ID:               existing.ID,
+				}); err != nil {
+					return fmt.Errorf("bind project conversation %s to %s: %w", existing.ID, options.session, err)
+				}
+				if options.contextReset == nil ||
+					existing.LatestSequence <= 0 ||
+					options.contextReset.ProviderItemID == "" {
+					return nil
+				}
+				reset := options.contextReset
+				detail := string(reset.Detail)
+				_, lookupErr := q.SelectConversationActivityByProviderItem(ctx,
+					gen.SelectConversationActivityByProviderItemParams{
+						ConversationID: existing.ID,
+						ProviderItemID: reset.ProviderItemID,
+					})
+				if lookupErr == nil {
+					return q.SettleConversationActivity(ctx, gen.SettleConversationActivityParams{
+						Status:         reset.Status,
+						Summary:        reset.Summary,
+						DetailJson:     detail,
+						UpdatedAt:      options.now,
+						ConversationID: existing.ID,
+						ProviderItemID: reset.ProviderItemID,
+					})
+				}
+				if !errors.Is(lookupErr, sql.ErrNoRows) {
+					return fmt.Errorf("lookup reset boundary %s: %w", reset.ProviderItemID, lookupErr)
+				}
+				sequence, seqErr := q.NextConversationSequence(ctx, gen.NextConversationSequenceParams{
+					UpdatedAt: options.now,
+					ID:        existing.ID,
+				})
+				if seqErr != nil {
+					return fmt.Errorf("allocate reset boundary sequence: %w", seqErr)
+				}
+				existing.LatestSequence = sequence
+				return q.InsertConversationActivity(ctx, gen.InsertConversationActivityParams{
+					ID:             reset.ID,
+					ConversationID: existing.ID,
+					TurnID:         sql.NullString{},
+					Sequence:       sequence,
+					Kind:           reset.Kind,
+					Status:         reset.Status,
+					Summary:        reset.Summary,
+					DetailJson:     detail,
+					RequestID:      reset.RequestID,
+					ProviderItemID: reset.ProviderItemID,
+					CreatedAt:      options.now,
+					UpdatedAt:      options.now,
+				})
+			})
+			if err != nil {
+				return domain.ConversationRecord{}, err
+			}
+			existing.CurrentSessionID = &options.session
+			existing.UpdatedAt = options.now
 			return conversationToDomain(existing), nil
 		} else if !errors.Is(err, sql.ErrNoRows) {
-			return domain.ConversationRecord{}, fmt.Errorf("select project conversation for %s: %w", project, err)
+			return domain.ConversationRecord{}, fmt.Errorf("select project conversation for %s: %w", options.project, err)
 		}
 	} else {
 		scope = domain.ConversationScopeSession
-		if existing, err := s.qw.SelectConversationBySession(ctx, &session); err == nil {
+		if existing, err := s.qw.SelectConversationBySession(ctx, &options.session); err == nil {
 			return conversationToDomain(existing), nil
 		} else if !errors.Is(err, sql.ErrNoRows) {
-			return domain.ConversationRecord{}, fmt.Errorf("select conversation for %s: %w", session, err)
+			return domain.ConversationRecord{}, fmt.Errorf("select conversation for %s: %w", options.session, err)
 		}
 	}
 
 	var ownerSession *domain.SessionID
 	if scope == domain.ConversationScopeSession {
-		ownerSession = &session
+		ownerSession = &options.session
 	}
-	if err := s.qw.InsertConversation(ctx, gen.InsertConversationParams{
-		ID:               id,
-		Scope:            scope,
-		ProjectID:        project,
-		SessionID:        ownerSession,
-		CurrentSessionID: &session,
-		CreatedAt:        now,
-		UpdatedAt:        now,
-	}); err != nil {
-		return domain.ConversationRecord{}, fmt.Errorf("insert conversation %s: %w", id, err)
+	rootBranchID := options.id + ":root"
+	err := s.inTx(ctx, "insert conversation", func(q *gen.Queries) error {
+		owner, getErr := q.GetSession(ctx, options.session)
+		if getErr != nil {
+			return fmt.Errorf("select controller session %s: %w", options.session, getErr)
+		}
+		if insertErr := q.InsertConversation(ctx, gen.InsertConversationParams{
+			ID:               options.id,
+			Scope:            scope,
+			ProjectID:        options.project,
+			SessionID:        ownerSession,
+			CurrentSessionID: &options.session,
+			ActiveBranchID:   rootBranchID,
+			CreatedAt:        options.now,
+			UpdatedAt:        options.now,
+		}); insertErr != nil {
+			return insertErr
+		}
+		return q.InsertConversationBranch(ctx, gen.InsertConversationBranchParams{
+			ID:                     rootBranchID,
+			ConversationID:         options.id,
+			SessionID:              nullableString(string(options.session)),
+			ProviderConversationID: owner.ProviderConversationID,
+			ForkAfterSequence:      0,
+			CreatedAt:              options.now,
+		})
+	})
+	if err != nil {
+		return domain.ConversationRecord{}, fmt.Errorf("insert conversation %s: %w", options.id, err)
 	}
 
 	return domain.ConversationRecord{
-		ID:        id,
-		Scope:     scope,
-		ProjectID: project,
-		SessionID: session,
-		CreatedAt: now,
-		UpdatedAt: now,
+		ID:             options.id,
+		Scope:          scope,
+		ProjectID:      options.project,
+		SessionID:      options.session,
+		ActiveBranchID: rootBranchID,
+		CreatedAt:      options.now,
+		UpdatedAt:      options.now,
 	}, nil
+}
+
+// CreateConversationBranch records a provider-thread child without changing the
+// active controller. Activation is a separate transaction after the replacement
+// provider controller is ready.
+func (s *Store) CreateConversationBranch(
+	ctx context.Context,
+	branch domain.ConversationBranch,
+	now time.Time,
+) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	return s.inTx(ctx, "insert conversation branch", func(q *gen.Queries) error {
+		return insertConversationBranchTx(ctx, q, branch, now)
+	})
+}
+
+func insertConversationBranchTx(
+	ctx context.Context,
+	q *gen.Queries,
+	branch domain.ConversationBranch,
+	now time.Time,
+) error {
+	conversation, err := q.SelectConversationByID(ctx, branch.ConversationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: conversation %s", domain.ErrNoConversationBranch, branch.ConversationID)
+	}
+	if err != nil {
+		return fmt.Errorf("select conversation %s: %w", branch.ConversationID, err)
+	}
+	if branch.SessionID == "" && conversation.CurrentSessionID != nil {
+		branch.SessionID = *conversation.CurrentSessionID
+	}
+	if branch.ParentBranchID != "" {
+		if _, err := q.SelectConversationBranch(ctx, gen.SelectConversationBranchParams{
+			ConversationID: branch.ConversationID,
+			BranchID:       branch.ParentBranchID,
+		}); err != nil {
+			return fmt.Errorf("parent branch %s is not in conversation %s: %w",
+				branch.ParentBranchID, branch.ConversationID, err)
+		}
+	}
+	for label, turnID := range map[string]string{
+		"fork-after":  branch.ForkAfterTurnID,
+		"replaced":    branch.ReplacedTurnID,
+		"replacement": branch.ReplacementTurnID,
+	} {
+		if turnID == "" {
+			continue
+		}
+		turn, turnErr := q.SelectConversationTurnByID(ctx, turnID)
+		if turnErr != nil || turn.ConversationID != branch.ConversationID {
+			if turnErr == nil {
+				turnErr = ErrConversationTurnNotFound
+			}
+			return fmt.Errorf("%s turn %s is not in conversation %s: %w",
+				label, turnID, branch.ConversationID, turnErr)
+		}
+	}
+	if now.IsZero() {
+		now = branch.CreatedAt
+	}
+	if err := q.InsertConversationBranch(ctx, gen.InsertConversationBranchParams{
+		ID:                     branch.ID,
+		ConversationID:         branch.ConversationID,
+		SessionID:              nullableString(string(branch.SessionID)),
+		ProviderConversationID: branch.ProviderConversationID,
+		ParentBranchID:         nullableString(branch.ParentBranchID),
+		ForkAfterTurnID:        nullableString(branch.ForkAfterTurnID),
+		ReplacedTurnID:         nullableString(branch.ReplacedTurnID),
+		ReplacementTurnID:      nullableString(branch.ReplacementTurnID),
+		ForkAfterSequence:      branch.ForkAfterSequence,
+		CreatedAt:              now,
+	}); err != nil {
+		return fmt.Errorf("insert conversation branch %s: %w", branch.ID, err)
+	}
+	return nil
+}
+
+// CreateAndActivateConversationBranch publishes a ready provider branch and the
+// session controller generation in one transaction. The caller retains the
+// fenced source controller until this commit succeeds.
+func (s *Store) CreateAndActivateConversationBranch(
+	ctx context.Context,
+	sessionID domain.SessionID,
+	branch domain.ConversationBranch,
+	generation string,
+	now time.Time,
+) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	return s.inTx(ctx, "create and activate conversation branch", func(q *gen.Queries) error {
+		if err := insertConversationBranchTx(ctx, q, branch, now); err != nil {
+			return err
+		}
+		conversationRows, err := q.ActivateConversationBranch(ctx, gen.ActivateConversationBranchParams{
+			ActiveBranchID: branch.ID,
+			UpdatedAt:      now,
+			ID:             branch.ConversationID,
+		})
+		if err != nil {
+			return fmt.Errorf("move conversation head: %w", err)
+		}
+		if conversationRows != 1 {
+			return fmt.Errorf("move conversation head: conversation %s not found", branch.ConversationID)
+		}
+		sessionRows, err := q.ActivateConversationBranchSession(ctx, gen.ActivateConversationBranchSessionParams{
+			ProviderConversationID: branch.ProviderConversationID,
+			ControllerGeneration:   generation,
+			UpdatedAt:              now,
+			ID:                     sessionID,
+		})
+		if err != nil {
+			return fmt.Errorf("move session controller: %w", err)
+		}
+		if sessionRows != 1 {
+			return fmt.Errorf("move session controller: live chat session %s not found", sessionID)
+		}
+		return nil
+	})
+}
+
+// ConversationBranch reads one branch and reports whether it is active.
+func (s *Store) ConversationBranch(
+	ctx context.Context,
+	conversationID, branchID string,
+) (domain.ConversationBranch, error) {
+	row, err := s.qr.SelectConversationBranch(ctx, gen.SelectConversationBranchParams{
+		ConversationID: conversationID,
+		BranchID:       branchID,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ConversationBranch{}, fmt.Errorf("%w: %s", domain.ErrNoConversationBranch, branchID)
+	}
+	if err != nil {
+		return domain.ConversationBranch{}, fmt.Errorf("select conversation branch %s: %w", branchID, err)
+	}
+	return conversationBranchToDomain(row), nil
+}
+
+// ConversationBranches lists every durable sibling and descendant in creation
+// order. Only the current head is marked active.
+func (s *Store) ConversationBranches(
+	ctx context.Context,
+	conversationID string,
+) ([]domain.ConversationBranch, error) {
+	rows, err := s.qr.SelectConversationBranches(ctx, conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("select conversation branches for %s: %w", conversationID, err)
+	}
+	branches := make([]domain.ConversationBranch, 0, len(rows))
+	for _, row := range rows {
+		branches = append(branches, conversationBranchListToDomain(row))
+	}
+	return branches, nil
+}
+
+// ConversationEditAnchor resolves the active-lineage fork point and preserves
+// the original structured delivery content for the replacement send.
+func (s *Store) ConversationEditAnchor(
+	ctx context.Context,
+	conversationID, replacedTurnID string,
+) (domain.ConversationEditAnchor, error) {
+	row, err := s.qr.SelectConversationEditAnchor(ctx, gen.SelectConversationEditAnchorParams{
+		ConversationID: conversationID,
+		ReplacedTurnID: nullableString(replacedTurnID),
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ConversationEditAnchor{}, fmt.Errorf("%w: %s", ErrConversationTurnNotFound, replacedTurnID)
+	}
+	if err != nil {
+		return domain.ConversationEditAnchor{}, fmt.Errorf("select conversation edit anchor %s: %w", replacedTurnID, err)
+	}
+	return domain.ConversationEditAnchor{
+		ConversationID:              row.ConversationID,
+		SourceBranchID:              row.SourceBranchID,
+		ReplacedTurnID:              row.ReplacedTurnID.String,
+		PreviousProviderTurnID:      row.PreviousProviderTurnID,
+		ForkAfterSequence:           row.ForkAfterSequence,
+		OriginalDeliveryContentJSON: row.OriginalDeliveryContentJson,
+		RetryActiveBranch:           row.RetryActiveBranch.Valid && row.RetryActiveBranch.Bool,
+	}, nil
+}
+
+// UpdateConversationBranchReplacement attaches the first turn created on a
+// child branch to the source prompt it replaces.
+func (s *Store) UpdateConversationBranchReplacement(
+	ctx context.Context,
+	branchID, replacementTurnID string,
+) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.UpdateConversationBranchReplacement(ctx,
+		gen.UpdateConversationBranchReplacementParams{
+			ReplacementTurnID: nullableString(replacementTurnID),
+			BranchID:          branchID,
+		})
+	if err != nil {
+		return fmt.Errorf("update conversation branch %s replacement: %w", branchID, err)
+	}
+	if rows != 1 {
+		return fmt.Errorf("%w: %s", domain.ErrNoConversationBranch, branchID)
+	}
+	return nil
+}
+
+// ActivateConversationBranch moves the durable conversation head and the Chat
+// controller's provider handle/generation together. If the session is not a live
+// Chat session, the conversation update is rolled back.
+func (s *Store) ActivateConversationBranch(
+	ctx context.Context,
+	sessionID domain.SessionID,
+	conversationID, branchID, providerConversationID, generation string,
+	now time.Time,
+) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	return s.inTx(ctx, "activate conversation branch", func(q *gen.Queries) error {
+		conversation, err := q.SelectConversationByID(ctx, conversationID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: conversation %s", domain.ErrNoConversationBranch, conversationID)
+		}
+		if err != nil {
+			return fmt.Errorf("select conversation %s: %w", conversationID, err)
+		}
+		if conversation.CurrentSessionID == nil || *conversation.CurrentSessionID != sessionID {
+			return fmt.Errorf("conversation %s is not controlled by session %s", conversationID, sessionID)
+		}
+		branch, err := q.SelectConversationBranch(ctx, gen.SelectConversationBranchParams{
+			ConversationID: conversationID,
+			BranchID:       branchID,
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %s", domain.ErrNoConversationBranch, branchID)
+		}
+		if err != nil {
+			return fmt.Errorf("select conversation branch %s: %w", branchID, err)
+		}
+		if branch.ProviderConversationID != providerConversationID {
+			return fmt.Errorf("activate conversation branch %s: provider conversation %q does not match stored %q",
+				branchID, providerConversationID, branch.ProviderConversationID)
+		}
+		conversationRows, err := q.ActivateConversationBranch(ctx, gen.ActivateConversationBranchParams{
+			ActiveBranchID: branchID,
+			UpdatedAt:      now,
+			ID:             conversationID,
+		})
+		if err != nil {
+			return fmt.Errorf("move conversation head: %w", err)
+		}
+		if conversationRows != 1 {
+			return fmt.Errorf("move conversation head: conversation %s not found", conversationID)
+		}
+		sessionRows, err := q.ActivateConversationBranchSession(ctx,
+			gen.ActivateConversationBranchSessionParams{
+				ProviderConversationID: providerConversationID,
+				ControllerGeneration:   generation,
+				UpdatedAt:              now,
+				ID:                     sessionID,
+			})
+		if err != nil {
+			return fmt.Errorf("move session controller: %w", err)
+		}
+		if sessionRows != 1 {
+			return fmt.Errorf("move session controller: live chat session %s not found", sessionID)
+		}
+		return nil
+	})
 }
 
 // ConversationForSession looks up a session's conversation.
@@ -128,10 +525,51 @@ func (s *Store) AppendUserMessage(
 	turnID string,
 	now time.Time,
 ) (created bool, err error) {
+	return s.appendUserMessage(ctx, conversationID, session, generation, msg, turnID, "", now)
+}
+
+// AppendRetryUserMessage records a retry and its source as one transaction.
+// Idempotency is owned by the explicit retry relation, not by caller-controlled
+// client message ids.
+func (s *Store) AppendRetryUserMessage(
+	ctx context.Context,
+	conversationID string,
+	session domain.SessionID,
+	generation string,
+	msg domain.ConversationMessage,
+	turnID string,
+	retryOfTurnID string,
+	now time.Time,
+) (created bool, err error) {
+	return s.appendUserMessage(ctx, conversationID, session, generation, msg, turnID, retryOfTurnID, now)
+}
+
+func (s *Store) appendUserMessage(
+	ctx context.Context,
+	conversationID string,
+	session domain.SessionID,
+	generation string,
+	msg domain.ConversationMessage,
+	turnID string,
+	retryOfTurnID string,
+	now time.Time,
+) (created bool, err error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	if msg.ClientMessageID != "" {
+	if retryOfTurnID != "" {
+		_, lookupErr := s.qr.SelectConversationRetryTurnIDBySource(ctx,
+			gen.SelectConversationRetryTurnIDBySourceParams{
+				ConversationID: conversationID,
+				RetryOfTurnID:  sql.NullString{String: retryOfTurnID, Valid: true},
+			})
+		if lookupErr == nil {
+			return false, nil
+		}
+		if !errors.Is(lookupErr, sql.ErrNoRows) {
+			return false, fmt.Errorf("lookup retry of turn %s: %w", retryOfTurnID, lookupErr)
+		}
+	} else if msg.ClientMessageID != "" {
 		existing, lookupErr := s.qr.SelectConversationMessageByClientID(ctx,
 			gen.SelectConversationMessageByClientIDParams{
 				ConversationID:  conversationID,
@@ -160,6 +598,7 @@ func (s *Store) AppendUserMessage(
 			ConversationID:       conversationID,
 			HandledBySessionID:   session,
 			ControllerGeneration: generation,
+			RetryOfTurnID:        nullableString(retryOfTurnID),
 			State:                domain.TurnStateQueued,
 			RequestedAt:          now,
 		}); err != nil {
@@ -283,16 +722,16 @@ func (s *Store) AppendImportedUserMessage(
 // BindTurnToProvider records the provider's turn id once a send is accepted and
 // marks the turn running.
 func (s *Store) BindTurnToProvider(ctx context.Context, turnID, providerTurnID string, now time.Time) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if err := s.qw.BindConversationTurnProviderID(ctx, gen.BindConversationTurnProviderIDParams{
+	q, unlock := s.conversationWriter(ctx)
+	defer unlock()
+	if err := q.BindConversationTurnProviderID(ctx, gen.BindConversationTurnProviderIDParams{
 		ProviderTurnID: providerTurnID,
 		StartedAt:      sql.NullTime{Time: now, Valid: true},
 		ID:             turnID,
 	}); err != nil {
 		return fmt.Errorf("bind turn %s to provider turn %s: %w", turnID, providerTurnID, err)
 	}
-	if err := s.qw.MarkConversationTurnStarted(ctx, gen.MarkConversationTurnStartedParams{
+	if err := q.MarkConversationTurnStarted(ctx, gen.MarkConversationTurnStartedParams{
 		StartedAt: sql.NullTime{Time: now, Valid: true},
 		ID:        turnID,
 	}); err != nil {
@@ -353,6 +792,8 @@ func terminalActivityStatus(state domain.TurnState) domain.ActivityStatus {
 	switch state {
 	case domain.TurnStateCompleted:
 		return domain.ActivityStatusCompleted
+	case domain.TurnStateRecovered:
+		return domain.ActivityStatusRecovered
 	case domain.TurnStateInterrupted:
 		return domain.ActivityStatusCancelled
 	default:
@@ -381,6 +822,21 @@ func (s *Store) SettleOrphanedTurns(ctx context.Context, session domain.SessionI
 		return fmt.Errorf("settle orphaned turns for %s: %w", session, err)
 	}
 	return nil
+}
+
+// ListVisibleRunningTurnProviderIDs returns the same active-branch running turns,
+// in the same order, that a conversation snapshot exposes to clients. Interrupt
+// uses the full set because a root and nested provider turn may overlap; settling
+// only one would leave the UI's Working state behind.
+func (s *Store) ListVisibleRunningTurnProviderIDs(
+	ctx context.Context,
+	conversationID string,
+) ([]string, error) {
+	providerTurnIDs, err := s.qr.ListVisibleRunningTurnsForConversation(ctx, conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("list visible running turns for %s: %w", conversationID, err)
+	}
+	return providerTurnIDs, nil
 }
 
 // SetConversationSettings records the provider choices for the next turn.
@@ -694,7 +1150,18 @@ func (s *Store) AppendActivityStreamedText(
 	if err != nil {
 		return false, fmt.Errorf("append streamed text to %s: %w", providerItemID, err)
 	}
-	return rows > 0, nil
+	if rows > 0 {
+		return true, nil
+	}
+	found, err := q.ConversationActivityExistsForProviderItem(ctx,
+		gen.ConversationActivityExistsForProviderItemParams{
+			ConversationID: conversationID,
+			ProviderItemID: providerItemID,
+		})
+	if err != nil {
+		return false, fmt.Errorf("find streamed text activity %s after no-op append: %w", providerItemID, err)
+	}
+	return found, nil
 }
 
 // SettleActivityStreamedText replaces streamed prose with the provider's settled
@@ -750,6 +1217,98 @@ func (s *Store) NextQueuedTurn(ctx context.Context, conversationID string) (doma
 	}, nil
 }
 
+// ReserveQueuedTurnForPromotion atomically removes one selected queued turn from
+// automatic drain and returns the durable content that must be steered.
+func (s *Store) ReserveQueuedTurnForPromotion(
+	ctx context.Context,
+	conversationID, turnID string,
+	now time.Time,
+) (domain.QueuedTurn, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.ReserveQueuedConversationTurnForPromotion(ctx,
+		gen.ReserveQueuedConversationTurnForPromotionParams{
+			PromotionStartedAt: sql.NullTime{Time: now, Valid: true},
+			ID:                 turnID, ConversationID: conversationID,
+		})
+	if err != nil {
+		return domain.QueuedTurn{}, fmt.Errorf("reserve queued turn %s: %w", turnID, err)
+	}
+	if rows == 0 {
+		return domain.QueuedTurn{}, fmt.Errorf("%w: %s", ErrQueuedTurnNotAvailable, turnID)
+	}
+	row, err := s.qw.SelectReservedConversationTurnForPromotion(ctx,
+		gen.SelectReservedConversationTurnForPromotionParams{ID: turnID, ConversationID: conversationID})
+	if err != nil {
+		// Do not strand a reservation when its message row is corrupt or absent.
+		_, _ = s.qw.ReleaseQueuedConversationTurnPromotion(ctx,
+			gen.ReleaseQueuedConversationTurnPromotionParams{ID: turnID, ConversationID: conversationID})
+		return domain.QueuedTurn{}, fmt.Errorf("load reserved queued turn %s: %w", turnID, err)
+	}
+	return domain.QueuedTurn{
+		TurnID: row.ID, Text: row.Text, ClientMessageID: row.ClientMessageID,
+		Origin: row.Origin, DeliveryContentJSON: row.DeliveryContentJson,
+	}, nil
+}
+
+// ReleaseQueuedTurnPromotion restores a provider-refused reservation without
+// changing its immutable queue order.
+func (s *Store) ReleaseQueuedTurnPromotion(
+	ctx context.Context,
+	conversationID, turnID string,
+) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.ReleaseQueuedConversationTurnPromotion(ctx,
+		gen.ReleaseQueuedConversationTurnPromotionParams{ID: turnID, ConversationID: conversationID})
+	if err != nil {
+		return fmt.Errorf("release queued turn promotion %s: %w", turnID, err)
+	}
+	if rows == 0 {
+		return fmt.Errorf("%w: %s", ErrQueuedTurnNotAvailable, turnID)
+	}
+	return nil
+}
+
+// CompleteQueuedTurnPromotion records the visible steer and retires its queued
+// source together, so snapshots can never show both copies or neither copy.
+func (s *Store) CompleteQueuedTurnPromotion(
+	ctx context.Context,
+	conversationID, sourceTurnID, providerTurnID string,
+	activity domain.ConversationActivity,
+	now time.Time,
+) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "complete queued turn promotion", func(q *gen.Queries) error {
+		target, err := q.SelectConversationTurnByProviderID(ctx,
+			gen.SelectConversationTurnByProviderIDParams{
+				ConversationID: conversationID, ProviderTurnID: providerTurnID,
+			})
+		if err != nil {
+			return fmt.Errorf("select promotion target %s: %w", providerTurnID, err)
+		}
+		txCtx := context.WithValue(ctx, conversationProjectionTxKey{}, q)
+		if err := s.UpsertActivity(txCtx, conversationID, providerTurnID, activity, now); err != nil {
+			return err
+		}
+		rows, err := q.CompleteQueuedConversationTurnPromotion(ctx,
+			gen.CompleteQueuedConversationTurnPromotionParams{
+				CompletedAt:      sql.NullTime{Time: now, Valid: true},
+				PromotedToTurnID: sql.NullString{String: target.ID, Valid: true},
+				ID:               sourceTurnID,
+				ConversationID:   conversationID,
+			})
+		if err != nil {
+			return fmt.Errorf("complete source turn %s: %w", sourceTurnID, err)
+		}
+		if rows == 0 {
+			return fmt.Errorf("%w: %s", ErrQueuedTurnNotAvailable, sourceTurnID)
+		}
+		return nil
+	})
+}
+
 // CancelQueuedTurns closes out everything queued at or before cutoff.
 //
 // They settle as interrupted rather than failed: nothing went wrong, the user
@@ -768,6 +1327,25 @@ func (s *Store) CancelQueuedTurns(
 		RequestedAt:    cutoff,
 	}); err != nil {
 		return fmt.Errorf("cancel queued turns for %s: %w", conversationID, err)
+	}
+	return nil
+}
+
+// CancelAllQueuedTurns closes the whole durable queue after an interface
+// handoff has synchronously fenced intake and promotion. Unlike an ordinary Stop
+// action, there is no post-request message to preserve with a timestamp cutoff.
+func (s *Store) CancelAllQueuedTurns(
+	ctx context.Context,
+	conversationID string,
+	now time.Time,
+) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := s.qw.CancelAllQueuedConversationTurns(ctx, gen.CancelAllQueuedConversationTurnsParams{
+		CompletedAt:    sql.NullTime{Time: now, Valid: true},
+		ConversationID: conversationID,
+	}); err != nil {
+		return fmt.Errorf("cancel all queued turns for %s: %w", conversationID, err)
 	}
 	return nil
 }
@@ -1014,7 +1592,18 @@ func (s *Store) AppendCommandOutput(
 	if err != nil {
 		return false, fmt.Errorf("append command output to %s: %w", providerItemID, err)
 	}
-	return rows > 0, nil
+	if rows > 0 {
+		return true, nil
+	}
+	found, err := q.ConversationActivityExistsForProviderItem(ctx,
+		gen.ConversationActivityExistsForProviderItemParams{
+			ConversationID: conversationID,
+			ProviderItemID: providerItemID,
+		})
+	if err != nil {
+		return false, fmt.Errorf("find command output activity %s after no-op append: %w", providerItemID, err)
+	}
+	return found, nil
 }
 
 // SetTurnDiff overwrites a turn's changed-file summary.
@@ -1344,12 +1933,14 @@ func (s *Store) ApplyProviderTitle(
 
 // ConversationSnapshot is the durable read model for one conversation.
 type ConversationSnapshot struct {
-	Conversation   domain.ConversationRecord
-	Turns          []domain.ConversationTurn
-	Messages       []domain.ConversationMessage
-	Activities     []domain.ConversationActivity
-	OldestSequence int64
-	HasMoreBefore  bool
+	Conversation               domain.ConversationRecord
+	Turns                      []domain.ConversationTurn
+	Messages                   []domain.ConversationMessage
+	Activities                 []domain.ConversationActivity
+	BranchPoints               []domain.ConversationBranchPoint
+	BranchedFromEarlierMessage bool
+	OldestSequence             int64
+	HasMoreBefore              bool
 }
 
 // DefaultConversationPageSize is the standard bounded read size for conversation snapshots.
@@ -1381,6 +1972,21 @@ func (s *Store) LoadConversationSnapshotPage(
 	if beforeSequence <= 0 || beforeSequence > conv.LatestSequence+1 {
 		beforeSequence = conv.LatestSequence + 1
 	}
+	visibleAfterSequence, err := s.conversationVisibleAfterSequence(ctx, conv)
+	if err != nil {
+		return ConversationSnapshot{}, err
+	}
+	presentation := s.conversationHistoryPresentation(ctx, conversationID)
+	if beforeSequence <= visibleAfterSequence {
+		snapshot := ConversationSnapshot{
+			Conversation:               conversationToDomain(conv),
+			BranchPoints:               presentation.branchPoints,
+			BranchedFromEarlierMessage: presentation.branchedFromEarlierMessage,
+			OldestSequence:             visibleAfterSequence,
+			HasMoreBefore:              false,
+		}
+		return snapshot, nil
+	}
 	fetchLimit := limit + 1
 
 	messageRows, err := s.qr.SelectConversationMessagesPage(ctx, gen.SelectConversationMessagesPageParams{
@@ -1402,10 +2008,14 @@ func (s *Store) LoadConversationSnapshotPage(
 
 	sequences := make([]int64, 0, len(messageRows)+len(activityRows))
 	for _, row := range messageRows {
-		sequences = append(sequences, row.Sequence)
+		if row.Sequence > visibleAfterSequence {
+			sequences = append(sequences, row.Sequence)
+		}
 	}
 	for _, row := range activityRows {
-		sequences = append(sequences, row.Sequence)
+		if row.Sequence > visibleAfterSequence {
+			sequences = append(sequences, row.Sequence)
+		}
 	}
 	sort.Slice(sequences, func(i, j int) bool { return sequences[i] > sequences[j] })
 	hasMore := int64(len(sequences)) > limit
@@ -1416,6 +2026,12 @@ func (s *Store) LoadConversationSnapshotPage(
 	if len(sequences) > 0 {
 		oldest = sequences[len(sequences)-1]
 	}
+	if len(sequences) == 0 || oldest < visibleAfterSequence {
+		oldest = visibleAfterSequence
+	}
+	if oldest <= visibleAfterSequence {
+		hasMore = false
+	}
 
 	turnRows, err := s.qr.SelectConversationTurnsPage(ctx, gen.SelectConversationTurnsPageParams{
 		ConversationID: conversationID,
@@ -1425,28 +2041,103 @@ func (s *Store) LoadConversationSnapshotPage(
 	if err != nil {
 		return ConversationSnapshot{}, fmt.Errorf("select turn page: %w", err)
 	}
+	retriedSources, err := s.conversationRetriedSources(ctx, conversationID)
+	if err != nil {
+		return ConversationSnapshot{}, err
+	}
 
 	snapshot := ConversationSnapshot{
-		Conversation:   conversationToDomain(conv),
-		OldestSequence: oldest,
-		HasMoreBefore:  hasMore,
+		Conversation:               conversationToDomain(conv),
+		BranchPoints:               presentation.branchPoints,
+		BranchedFromEarlierMessage: presentation.branchedFromEarlierMessage,
+		OldestSequence:             oldest,
+		HasMoreBefore:              hasMore,
 	}
 	for _, row := range turnRows {
-		snapshot.Turns = append(snapshot.Turns, turnToDomain(row))
+		if !conversationTurnVisibleAfterSequence(row, conv, visibleAfterSequence) {
+			continue
+		}
+		turn := turnToDomain(row)
+		turn.HasRetryAttempt = retriedSources[turn.ID]
+		presentation.filterInactiveProviderTurn(&turn)
+		snapshot.Turns = append(snapshot.Turns, turn)
 	}
 	// SQL returns newest-first so LIMIT is useful; the API contract remains
 	// oldest-first inside each page.
 	for i := len(messageRows) - 1; i >= 0; i-- {
-		if messageRows[i].Sequence >= oldest {
+		if messageRows[i].Sequence >= oldest && messageRows[i].Sequence > visibleAfterSequence {
 			snapshot.Messages = append(snapshot.Messages, messageToDomain(messageRows[i]))
 		}
 	}
 	for i := len(activityRows) - 1; i >= 0; i-- {
-		if activityRows[i].Sequence >= oldest {
+		if activityRows[i].Sequence >= oldest && activityRows[i].Sequence > visibleAfterSequence {
 			snapshot.Activities = append(snapshot.Activities, activityToDomain(activityRows[i]))
 		}
 	}
 	return snapshot, nil
+}
+
+func (s *Store) conversationVisibleAfterSequence(
+	ctx context.Context,
+	conv gen.Conversation,
+) (int64, error) {
+	if conv.Scope != domain.ConversationScopeProject || conv.CurrentSessionID == nil || *conv.CurrentSessionID == "" {
+		return 0, nil
+	}
+	sequence, err := s.qr.SelectConversationContextResetSequence(ctx, gen.SelectConversationContextResetSequenceParams{
+		ConversationID: conv.ID,
+		ProviderItemID: domain.ConversationContextResetProviderItemID(*conv.CurrentSessionID),
+	})
+	if err != nil {
+		return 0, fmt.Errorf("select context reset boundary for conversation %s: %w", conv.ID, err)
+	}
+	if sequence == 0 {
+		pending, pendingErr := s.projectConversationResetPending(ctx, conv)
+		if pendingErr != nil {
+			return 0, pendingErr
+		}
+		if pending {
+			return conv.LatestSequence, nil
+		}
+	}
+	return sequence, nil
+}
+
+func (s *Store) projectConversationResetPending(ctx context.Context, conv gen.Conversation) (bool, error) {
+	if conv.Scope != domain.ConversationScopeProject ||
+		conv.CurrentSessionID == nil ||
+		*conv.CurrentSessionID == "" ||
+		conv.LatestSequence <= 0 {
+		return false, nil
+	}
+	current, err := s.qr.GetSession(ctx, *conv.CurrentSessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("select current session %s: %w", *conv.CurrentSessionID, err)
+	}
+	if current.ProviderConversationID != "" {
+		return false, nil
+	}
+	active, err := s.qr.SelectConversationBranch(ctx, gen.SelectConversationBranchParams{
+		ConversationID: conv.ID,
+		BranchID:       conv.ActiveBranchID,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("select active branch %s: %w", conv.ActiveBranchID, err)
+	}
+	return active.SessionID.Valid && active.SessionID.String != string(*conv.CurrentSessionID), nil
+}
+
+func conversationTurnVisibleAfterSequence(row gen.ConversationTurn, conv gen.Conversation, visibleAfterSequence int64) bool {
+	if visibleAfterSequence <= 0 || conv.CurrentSessionID == nil {
+		return true
+	}
+	return row.HandledBySessionID == *conv.CurrentSessionID
 }
 
 // LoadConversationSnapshot reads a whole conversation. Items come back ordered by
@@ -1467,29 +2158,33 @@ func (s *Store) LoadConversationSnapshot(
 	if err != nil {
 		return ConversationSnapshot{}, fmt.Errorf("select turns: %w", err)
 	}
+	retriedSources, err := s.conversationRetriedSources(ctx, conversationID)
+	if err != nil {
+		return ConversationSnapshot{}, err
+	}
 	// Messages and activities exclude anything attached to a rolled-back turn: the
 	// agent has forgotten those, and a timeline that still showed them would be
 	// describing a conversation the agent is not in.
-	messageRows, err := s.qr.SelectConversationMessages(ctx,
-		gen.SelectConversationMessagesParams{
-			ConversationID:   conversationID,
-			ConversationID_2: conversationID,
-		})
+	messageRows, err := s.qr.SelectConversationMessages(ctx, conversationID)
 	if err != nil {
 		return ConversationSnapshot{}, fmt.Errorf("select messages: %w", err)
 	}
-	activityRows, err := s.qr.SelectConversationActivities(ctx,
-		gen.SelectConversationActivitiesParams{
-			ConversationID:   conversationID,
-			ConversationID_2: conversationID,
-		})
+	activityRows, err := s.qr.SelectConversationActivities(ctx, conversationID)
 	if err != nil {
 		return ConversationSnapshot{}, fmt.Errorf("select activities: %w", err)
 	}
 
-	snapshot := ConversationSnapshot{Conversation: conversationToDomain(conv)}
+	presentation := s.conversationHistoryPresentation(ctx, conversationID)
+	snapshot := ConversationSnapshot{
+		Conversation:               conversationToDomain(conv),
+		BranchPoints:               presentation.branchPoints,
+		BranchedFromEarlierMessage: presentation.branchedFromEarlierMessage,
+	}
 	for _, row := range turnRows {
-		snapshot.Turns = append(snapshot.Turns, turnToDomain(row))
+		turn := turnToDomain(row)
+		turn.HasRetryAttempt = retriedSources[turn.ID]
+		presentation.filterInactiveProviderTurn(&turn)
+		snapshot.Turns = append(snapshot.Turns, turn)
 	}
 	for _, row := range messageRows {
 		snapshot.Messages = append(snapshot.Messages, messageToDomain(row))
@@ -1498,6 +2193,116 @@ func (s *Store) LoadConversationSnapshot(
 		snapshot.Activities = append(snapshot.Activities, activityToDomain(row))
 	}
 	return snapshot, nil
+}
+
+func (s *Store) conversationRetriedSources(ctx context.Context, conversationID string) (map[string]bool, error) {
+	rows, err := s.qr.SelectConversationRetriedSourceTurnIDs(ctx, conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("select retried conversation sources: %w", err)
+	}
+	sources := make(map[string]bool, len(rows))
+	for _, sourceTurnID := range rows {
+		sources[sourceTurnID] = true
+	}
+	return sources, nil
+}
+
+type conversationHistoryPresentation struct {
+	activeProviderScopeID      string
+	branchProviderScopes       map[string]string
+	branchPoints               []domain.ConversationBranchPoint
+	branchedFromEarlierMessage bool
+}
+
+func (p conversationHistoryPresentation) filterInactiveProviderTurn(turn *domain.ConversationTurn) {
+	if p.activeProviderScopeID == "" || turn.BranchID == "" {
+		return
+	}
+	providerScopeID, known := p.branchProviderScopes[turn.BranchID]
+	if known && providerScopeID != p.activeProviderScopeID {
+		// The opaque id remains durable in SQLite, but exposing it on the active
+		// snapshot would draw rollback/edit controls that the current provider can
+		// never honor.
+		turn.ProviderTurnID = ""
+	}
+}
+
+// conversationHistoryPresentation scopes edit affordances to the provider that
+// currently owns the conversation. Provider boundaries are parented lineage
+// nodes, but unlike an edit branch they replace no human prompt.
+func (s *Store) conversationHistoryPresentation(
+	ctx context.Context,
+	conversationID string,
+) conversationHistoryPresentation {
+	branches, err := s.ConversationBranches(ctx, conversationID)
+	if err != nil {
+		return conversationHistoryPresentation{}
+	}
+	presentation := conversationHistoryPresentation{
+		branchProviderScopes: make(map[string]string, len(branches)),
+	}
+	for _, branch := range branches {
+		presentation.branchProviderScopes[branch.ID] = branch.ProviderScopeID
+		if branch.Active {
+			presentation.activeProviderScopeID = branch.ProviderScopeID
+			presentation.branchedFromEarlierMessage =
+				branch.ParentBranchID != "" && branch.ReplacedTurnID != ""
+		}
+	}
+	presentation.branchPoints = conversationBranchPointsForProviderScope(
+		branches, presentation.activeProviderScopeID)
+	return presentation
+}
+
+func conversationBranchPointsForProviderScope(
+	branches []domain.ConversationBranch,
+	activeProviderScopeID string,
+) []domain.ConversationBranchPoint {
+	type groupKey struct {
+		sourceBranchID string
+		replacedTurnID string
+	}
+	type member struct {
+		branchID string
+		turnID   string
+	}
+	groups := make(map[groupKey][]member)
+	groupByReplacement := make(map[string]groupKey)
+	order := make([]groupKey, 0)
+	for _, branch := range branches {
+		if branch.ProviderScopeID != activeProviderScopeID ||
+			branch.ParentBranchID == "" || branch.ReplacedTurnID == "" || branch.ReplacementTurnID == "" {
+			continue
+		}
+		key := groupKey{sourceBranchID: branch.ParentBranchID, replacedTurnID: branch.ReplacedTurnID}
+		if existing, ok := groupByReplacement[branch.ReplacedTurnID]; ok {
+			key = existing
+		}
+		if _, exists := groups[key]; !exists {
+			order = append(order, key)
+			groups[key] = []member{{branchID: key.sourceBranchID, turnID: key.replacedTurnID}}
+		}
+		groups[key] = append(groups[key], member{branchID: branch.ID, turnID: branch.ReplacementTurnID})
+		groupByReplacement[branch.ReplacementTurnID] = key
+	}
+
+	points := make([]domain.ConversationBranchPoint, 0, len(branches))
+	for _, key := range order {
+		members := groups[key]
+		for index, current := range members {
+			point := domain.ConversationBranchPoint{
+				TurnID: current.turnID, Position: index + 1, Total: len(members),
+			}
+			if index > 0 {
+				point.PreviousBranchID = members[index-1].branchID
+			}
+			if index+1 < len(members) {
+				point.NextBranchID = members[index+1].branchID
+			}
+			points = append(points, point)
+		}
+	}
+	return points
 }
 
 /* ---- helpers ---------------------------------------------------------- */
@@ -1525,6 +2330,7 @@ func conversationToDomain(row gen.Conversation) domain.ConversationRecord {
 		ID:             row.ID,
 		Scope:          row.Scope,
 		ProjectID:      row.ProjectID,
+		ActiveBranchID: row.ActiveBranchID,
 		LatestSequence: row.LatestSequence,
 		Settings: domain.ConversationSettings{
 			Model:           row.Model.String,
@@ -1552,6 +2358,40 @@ func conversationToDomain(row gen.Conversation) domain.ConversationRecord {
 		rec.MCPServers = *servers
 	}
 	return rec
+}
+
+func conversationBranchToDomain(row gen.SelectConversationBranchRow) domain.ConversationBranch {
+	return domain.ConversationBranch{
+		ID:                     row.ID,
+		ConversationID:         row.ConversationID,
+		SessionID:              domain.SessionID(row.SessionID.String),
+		ProviderConversationID: row.ProviderConversationID,
+		ProviderScopeID:        row.ProviderScopeID,
+		ParentBranchID:         row.ParentBranchID.String,
+		ForkAfterTurnID:        row.ForkAfterTurnID.String,
+		ReplacedTurnID:         row.ReplacedTurnID.String,
+		ReplacementTurnID:      row.ReplacementTurnID.String,
+		ForkAfterSequence:      row.ForkAfterSequence,
+		Active:                 row.Active,
+		CreatedAt:              row.CreatedAt,
+	}
+}
+
+func conversationBranchListToDomain(row gen.SelectConversationBranchesRow) domain.ConversationBranch {
+	return domain.ConversationBranch{
+		ID:                     row.ID,
+		ConversationID:         row.ConversationID,
+		SessionID:              domain.SessionID(row.SessionID.String),
+		ProviderConversationID: row.ProviderConversationID,
+		ProviderScopeID:        row.ProviderScopeID,
+		ParentBranchID:         row.ParentBranchID.String,
+		ForkAfterTurnID:        row.ForkAfterTurnID.String,
+		ReplacedTurnID:         row.ReplacedTurnID.String,
+		ReplacementTurnID:      row.ReplacementTurnID.String,
+		ForkAfterSequence:      row.ForkAfterSequence,
+		Active:                 row.Active,
+		CreatedAt:              row.CreatedAt,
+	}
 }
 
 // decodeJSONColumn reads one of the conversation's latest-wins JSON columns.
@@ -1628,11 +2468,15 @@ func turnToDomain(row gen.ConversationTurn) domain.ConversationTurn {
 	turn := domain.ConversationTurn{
 		ID:                 row.ID,
 		ConversationID:     row.ConversationID,
+		BranchID:           row.BranchID,
 		HandledBySessionID: row.HandledBySessionID,
 		ProviderTurnID:     row.ProviderTurnID,
 		State:              row.State,
 		ErrorMessage:       row.ErrorMessage,
 		RequestedAt:        row.RequestedAt,
+	}
+	if row.RetryOfTurnID.Valid {
+		turn.RetryOfTurnID = row.RetryOfTurnID.String
 	}
 	if row.StartedAt.Valid {
 		started := row.StartedAt.Time
@@ -1728,10 +2572,43 @@ func (s *Store) ProviderEventsSince(
 		gen.SelectConversationProviderEventsParams{
 			ConversationID: conversationID,
 			ID:             afterID,
-			Limit:          limit,
+			PageLimit:      limit,
 		})
 	if err != nil {
 		return nil, fmt.Errorf("select provider events for %s: %w", conversationID, err)
 	}
 	return rows, nil
+}
+
+// RetryPrompt returns the durable human prompt of a failed turn, for
+// re-dispatching it as a new turn. The content is loaded from AO's own rows
+// rather than from a client request that could be stale or substituted.
+func (s *Store) RetryPrompt(ctx context.Context, conversationID, turnID string) (domain.RetryPrompt, error) {
+	row, err := s.qr.SelectRetryableConversationPrompt(ctx, gen.SelectRetryableConversationPromptParams{
+		ID: turnID, ConversationID: conversationID,
+	})
+	if err != nil {
+		return domain.RetryPrompt{}, err
+	}
+	return domain.RetryPrompt{
+		Text:                row.Text,
+		Origin:              row.Origin,
+		DeliveryContentJSON: row.DeliveryContentJson,
+		ActiveLineage:       row.ActiveLineage,
+	}, nil
+}
+
+// RetryTurnIDForSource returns the retry attempt already linked to a source.
+func (s *Store) RetryTurnIDForSource(ctx context.Context, conversationID, sourceTurnID string) (string, bool, error) {
+	row, err := s.qr.SelectConversationRetryTurnIDBySource(ctx, gen.SelectConversationRetryTurnIDBySourceParams{
+		ConversationID: conversationID,
+		RetryOfTurnID:  sql.NullString{String: sourceTurnID, Valid: true},
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return row, true, nil
 }

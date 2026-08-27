@@ -10,7 +10,7 @@
  */
 
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import type { components } from "../../api/schema";
 import { apiClient, apiErrorCode, apiErrorMessage } from "../lib/api-client";
 import { workspaceQueryKey } from "./useWorkspaceQuery";
@@ -52,8 +52,18 @@ export interface ConversationSendInput {
 	resources?: WireResourceContent[];
 }
 
+export const conversationQueryRoot = ["conversation"] as const;
+
 export function conversationQueryKey(sessionId: string) {
-	return ["conversation", sessionId] as const;
+	return [...conversationQueryRoot, sessionId] as const;
+}
+
+export function conversationModelsQueryKey(sessionId: string) {
+	return ["conversation-models", sessionId] as const;
+}
+
+export function conversationConfigOptionsQueryKey(sessionId: string) {
+	return ["conversation-config-options", sessionId] as const;
 }
 
 const CONVERSATION_PAGE_SIZE = 200;
@@ -214,6 +224,10 @@ export function useConversationCommands(sessionId: string | undefined) {
 			if (error) throw error;
 		},
 		onSuccess: invalidate,
+		// A failed interrupt (e.g. CHAT_NO_ACTIVE_TURN) means the cached turn
+		// state is wrong. Refetch so the UI discovers the real state instead of
+		// keeping a Working bar the user cannot dismiss.
+		onError: invalidate,
 	});
 
 	const resume = useMutation({
@@ -303,6 +317,18 @@ export function useConversationCommands(sessionId: string | undefined) {
 		onSuccess: invalidate,
 	});
 
+	const promoteQueuedTurn = useMutation({
+		mutationFn: async (turnId: string) => {
+			const { data, error } = await apiClient.POST(
+				"/api/v1/sessions/{sessionId}/conversation/turns/{turnId}/steer",
+				{ params: { path: { sessionId: sessionId as string, turnId } } },
+			);
+			if (error) throw error;
+			return data;
+		},
+		onSuccess: invalidate,
+	});
+
 	/**
 	 * Restart the tool servers.
 	 *
@@ -335,6 +361,45 @@ export function useConversationCommands(sessionId: string | undefined) {
 		onSuccess: invalidate,
 	});
 
+	const retryTurn = useMutation({
+		mutationFn: async (turnId: string) => {
+			const { data, error } = await apiClient.POST(
+				"/api/v1/sessions/{sessionId}/conversation/turns/{turnId}/retry",
+				{ params: { path: { sessionId: sessionId as string, turnId } } },
+			);
+			if (error) throw error;
+			return data;
+		},
+		onSuccess: invalidate,
+	});
+
+	const editMessage = useMutation({
+		mutationFn: async ({ turnId, text }: { turnId: string; text: string }) => {
+			const { data, error } = await apiClient.POST(
+				"/api/v1/sessions/{sessionId}/conversation/turns/{turnId}/edit",
+				{
+					params: { path: { sessionId: sessionId as string, turnId } },
+					body: { text, clientMessageId: crypto.randomUUID() },
+				},
+			);
+			if (error) throw error;
+			return data;
+		},
+		onSettled: invalidate,
+	});
+
+	const activateBranch = useMutation({
+		mutationFn: async (branchId: string) => {
+			const { data, error } = await apiClient.POST(
+				"/api/v1/sessions/{sessionId}/conversation/branches/{branchId}/activate",
+				{ params: { path: { sessionId: sessionId as string, branchId } } },
+			);
+			if (error) throw error;
+			return data;
+		},
+		onSettled: invalidate,
+	});
+
 	return {
 		send: (input: string | ConversationSendInput) =>
 			send.mutateAsync(typeof input === "string" ? { text: input } : input),
@@ -348,7 +413,7 @@ export function useConversationCommands(sessionId: string | undefined) {
 		resumeAgent: () => resume.mutateAsync(),
 		resumingAgent: resume.isPending,
 		resumeError: resume.error ? apiErrorMessage(resume.error) : undefined,
-		compact: () => compact.mutate(),
+		compact: () => compact.mutateAsync(),
 		chooseSettings: (settings: TurnSettings) => chooseSettings.mutate(settings),
 		/** A compaction is in flight provider-side and takes seconds, so it reads as
 		 *  its own state rather than folding into the generic busy flag, which also
@@ -368,7 +433,22 @@ export function useConversationCommands(sessionId: string | undefined) {
 		rollback: (turnId: string) => rollback.mutateAsync(turnId),
 		rollbackPending: rollback.isPending,
 		rollbackError: rollback.error ? apiErrorMessage(rollback.error) : undefined,
+		retryControl: {
+			retry: (turnId: string) => retryTurn.mutateAsync(turnId),
+			pending: retryTurn.isPending,
+			error: retryTurn.error ? apiErrorMessage(retryTurn.error) : undefined,
+			turnId: retryTurn.variables,
+		},
+		editMessage: (turnId: string, text: string) => editMessage.mutateAsync({ turnId, text }),
+		editMessagePending: editMessage.isPending,
+		editMessageError: editMessage.error ? apiErrorMessage(editMessage.error) : undefined,
+		activateBranch: (branchId: string) => activateBranch.mutateAsync(branchId),
+		activateBranchPending: activateBranch.isPending,
+		activateBranchError: activateBranch.error
+			? apiErrorMessage(activateBranch.error)
+			: undefined,
 		steer: (text: string) => steer.mutateAsync(text),
+		promoteQueuedTurn: (turnId: string) => promoteQueuedTurn.mutateAsync(turnId),
 		steerPending: steer.isPending,
 		/**
 		 * Why the last steer was refused, or undefined. Only the retryable and
@@ -434,7 +514,7 @@ function steerRefusal(error: unknown): string | undefined {
  */
 export function useConversationModels(sessionId: string | undefined, enabled: boolean) {
 	const query = useQuery({
-		queryKey: ["conversation-models", sessionId ?? ""],
+		queryKey: conversationModelsQueryKey(sessionId ?? ""),
 		enabled: Boolean(sessionId) && enabled,
 		// The catalog changes on the scale of provider releases, not turns.
 		staleTime: 5 * 60 * 1000,
@@ -466,7 +546,12 @@ export function useConversationModels(sessionId: string | undefined, enabled: bo
  */
 export function useConversationConfigOptions(sessionId: string | undefined, enabled: boolean) {
 	const queryClient = useQueryClient();
-	const queryKey = ["conversation-config-options", sessionId ?? ""] as const;
+	const queryKey = conversationConfigOptionsQueryKey(sessionId ?? "");
+	// Set for as long as a selection is being written. Cancelling in-flight reads
+	// only closes half the race — without also holding the poll, the interval can
+	// start a fresh read mid-write whose pre-change catalog lands after the
+	// mutation's own result and reverts the picker the user just used.
+	const [writing, setWriting] = useState(false);
 	const query = useQuery({
 		queryKey,
 		enabled: Boolean(sessionId) && enabled,
@@ -474,7 +559,7 @@ export function useConversationConfigOptions(sessionId: string | undefined, enab
 		// ACP can push a replacement catalog when one option changes. Until the
 		// renderer consumes daemon change events, a light poll keeps those updates
 		// visible without coupling them to conversation history polling.
-		refetchInterval: CONFIG_OPTIONS_POLL_INTERVAL_MS,
+		refetchInterval: writing ? false : CONFIG_OPTIONS_POLL_INTERVAL_MS,
 		queryFn: async () => {
 			const { data, error } = await apiClient.GET(
 				"/api/v1/sessions/{sessionId}/conversation/config-options",
@@ -485,6 +570,11 @@ export function useConversationConfigOptions(sessionId: string | undefined, enab
 		},
 	});
 	const mutation = useMutation({
+		// Held across the whole write, paired with the cancel below: `onMutate`
+		// runs before the request and `onSettled` after the result is committed,
+		// so no poll can start or land inside that window.
+		onMutate: () => setWriting(true),
+		onSettled: () => setWriting(false),
 		mutationFn: async ({
 			optionId,
 			value,
@@ -492,6 +582,10 @@ export function useConversationConfigOptions(sessionId: string | undefined, enab
 			optionId: string;
 			value: ChatConfigOptionValue;
 		}) => {
+			// A read already in flight when the user picked would otherwise land
+			// after this mutation's setQueryData and put the pre-change catalog
+			// back, reverting the picker to the old value until the next poll.
+			await queryClient.cancelQueries({ queryKey });
 			const { data, error } = await apiClient.PATCH(
 				"/api/v1/sessions/{sessionId}/conversation/config-options/{configId}",
 				{
@@ -690,10 +784,21 @@ function toSnapshot(wire: WireSnapshot): ConversationSnapshot {
 				)
 			: undefined,
 		capabilities: wire.capabilities?.length ? wire.capabilities : undefined,
+		activeBranchId: wire.activeBranchId || undefined,
+		branchedFromEarlierMessage: wire.branchedFromEarlierMessage ?? undefined,
+		branchPoints: (wire.branchPoints ?? []).map((point) => ({
+			turnId: point.turnId,
+			position: point.position,
+			total: point.total,
+			previousBranchId: point.previousBranchId || undefined,
+			nextBranchId: point.nextBranchId || undefined,
+		})),
 		turns: (wire.turns ?? []).map((turn) => ({
 			id: turn.id,
 			state: turn.state as TurnState,
 			providerTurnId: turn.providerTurnId,
+			retryOfTurnId: turn.retryOfTurnId,
+			hasRetryAttempt: turn.hasRetryAttempt,
 			errorMessage: turn.errorMessage,
 			requestedAt: turn.requestedAt,
 			startedAt: turn.startedAt ?? undefined,
@@ -768,6 +873,13 @@ function toMessage(wire: WireMessage): ConversationMessage {
 		role: wire.role as MessageRole,
 		origin: wire.origin as MessageOrigin,
 		text: wire.text,
+		content: (wire.content ?? []).map((item) => ({
+			type: item.type,
+			mimeType: item.mimeType || undefined,
+			uri: item.uri || undefined,
+			name: item.name || undefined,
+		})),
+		editAvailable: wire.editAvailable ?? undefined,
 		streaming: wire.streaming,
 		createdAt: wire.createdAt,
 	};
@@ -801,14 +913,25 @@ function readDecisions(detail: Record<string, unknown>): DecisionOption[] | unde
 	const options: DecisionOption[] = [];
 	for (const entry of raw) {
 		if (entry && typeof entry === "object" && "id" in entry) {
-			const option = entry as { id?: unknown; label?: unknown };
+			const option = entry as { id?: unknown; label?: unknown; kind?: unknown };
 			if (typeof option.id === "string" && option.id !== "") {
+				const kind = isDecisionKind(option.kind) ? option.kind : undefined;
 				options.push({
 					id: option.id,
 					label: typeof option.label === "string" && option.label ? option.label : option.id,
+					kind,
 				});
 			}
 		}
 	}
 	return options.length > 0 ? options : undefined;
+}
+
+function isDecisionKind(value: unknown): value is NonNullable<DecisionOption["kind"]> {
+	return (
+		value === "allow_once" ||
+		value === "allow_always" ||
+		value === "reject_once" ||
+		value === "reject_always"
+	);
 }

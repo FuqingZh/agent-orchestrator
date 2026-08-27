@@ -12,6 +12,7 @@ import (
 	acpsdk "github.com/coder/acp-go-sdk"
 	"github.com/google/uuid"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/commanddetail"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
@@ -55,59 +56,113 @@ func (c *conversation) RequestPermission(
 	if len(params.Options) == 0 {
 		return acpsdk.RequestPermissionResponse{Outcome: acpsdk.NewRequestPermissionOutcomeCancelled()}, nil
 	}
-	requestID := uuid.NewString()
-	options := make(map[string]acpsdk.PermissionOption, len(params.Options))
+	c.mu.Lock()
+	policy, mode := c.permissionFor, c.permissionMode
+	c.mu.Unlock()
+	if policy != nil {
+		if selected, handled := policy(mode, params); handled {
+			for _, option := range params.Options {
+				if option.OptionId == selected {
+					return acpsdk.RequestPermissionResponse{
+						Outcome: acpsdk.NewRequestPermissionOutcomeSelected(selected),
+					}, nil
+				}
+			}
+			return acpsdk.RequestPermissionResponse{}, fmt.Errorf(
+				"provider permission policy selected unoffered option %q", selected)
+		}
+	}
 	decisions := make([]ports.ChatDecisionOption, 0, len(params.Options))
 	for _, option := range params.Options {
 		id := string(option.OptionId)
-		options[id] = option
 		raw, _ := json.Marshal(option)
-		decisions = append(decisions, ports.ChatDecisionOption{ID: id, Label: option.Name, Raw: raw})
+		decisions = append(decisions, ports.ChatDecisionOption{
+			ID: id, Label: option.Name, Kind: ports.ChatDecisionKind(option.Kind), Raw: raw,
+		})
+	}
+	summary := "Permission required"
+	if params.ToolCall.Title != nil && strings.TrimSpace(*params.ToolCall.Title) != "" {
+		summary = *params.ToolCall.Title
+	}
+	selected, err := c.RequestApproval(ctx, ClientApprovalRequest{
+		Summary: summary, ActivityKind: activityKindFromTool(pointerValue(params.ToolCall.Kind)),
+		Detail:    approvalToolDetail(params.ToolCall, activityKindFromTool(pointerValue(params.ToolCall.Kind))),
+		Decisions: decisions,
+	})
+	if err != nil || selected == "" {
+		return acpsdk.RequestPermissionResponse{Outcome: acpsdk.NewRequestPermissionOutcomeCancelled()}, err
+	}
+	return acpsdk.RequestPermissionResponse{
+		Outcome: acpsdk.NewRequestPermissionOutcomeSelected(acpsdk.PermissionOptionId(selected)),
+	}, nil
+}
+
+// RequestApproval parks a provider extension on AO's durable approval flow.
+func (c *conversation) RequestApproval(
+	ctx context.Context,
+	params ClientApprovalRequest,
+) (string, error) {
+	if len(params.Decisions) == 0 {
+		return "", nil
+	}
+	requestID := uuid.NewString()
+	options := make(map[string]json.RawMessage, len(params.Decisions))
+	for _, option := range params.Decisions {
+		options[option.ID] = append(json.RawMessage(nil), option.Raw...)
 	}
 	request := &parkedPermission{options: options, result: make(chan string, 1)}
 
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return acpsdk.RequestPermissionResponse{Outcome: acpsdk.NewRequestPermissionOutcomeCancelled()}, nil
+		return "", nil
 	}
 	c.pending[requestID] = request
 	turnID := c.activeTurn
 	c.mu.Unlock()
-
-	summary := "Permission required"
-	if params.ToolCall.Title != nil && strings.TrimSpace(*params.ToolCall.Title) != "" {
-		summary = *params.ToolCall.Title
-	}
 	c.emit(ports.ChatEvent{
 		Kind:           ports.ChatEventApprovalRequested,
 		ProviderTurnID: turnID,
-		ProviderItemID: string(params.ToolCall.ToolCallId),
-		ActivityKind:   activityKindFromTool(pointerValue(params.ToolCall.Kind)),
+		ProviderItemID: requestID,
+		ActivityKind:   params.ActivityKind,
 		ActivityStatus: domain.ActivityStatusPending,
-		Summary:        summary,
+		Summary:        params.Summary,
+		Detail:         params.Detail,
 		RequestID:      requestID,
-		Decisions:      decisions,
+		Decisions:      params.Decisions,
 	})
 
 	timer := timeAfter(approvalWait)
 	select {
 	case selected := <-request.result:
-		if selected == "" {
-			return acpsdk.RequestPermissionResponse{Outcome: acpsdk.NewRequestPermissionOutcomeCancelled()}, nil
-		}
-		return acpsdk.RequestPermissionResponse{
-			Outcome: acpsdk.NewRequestPermissionOutcomeSelected(acpsdk.PermissionOptionId(selected)),
-		}, nil
+		return selected, nil
 	case <-ctx.Done():
 		c.discardPermission(requestID)
 		c.emit(ports.ChatEvent{Kind: ports.ChatEventApprovalResolved, RequestID: requestID})
-		return acpsdk.RequestPermissionResponse{Outcome: acpsdk.NewRequestPermissionOutcomeCancelled()}, nil
+		return "", nil
 	case <-timer:
 		c.discardPermission(requestID)
 		c.emit(ports.ChatEvent{Kind: ports.ChatEventApprovalResolved, RequestID: requestID})
-		return acpsdk.RequestPermissionResponse{Outcome: acpsdk.NewRequestPermissionOutcomeCancelled()}, nil
+		return "", nil
 	}
+}
+
+func approvalToolDetail(tool acpsdk.ToolCallUpdate, activityKind domain.ActivityKind) []byte {
+	detail := map[string]any{
+		"protocol": "acp", "toolKind": pointerValue(tool.Kind),
+		"subjectKind": string(activityKind),
+	}
+	if tool.RawInput != nil {
+		detail["input"] = tool.RawInput
+	}
+	if claude := nestedMap(tool.Meta, "claudeCode"); claude != nil {
+		copyDetail(detail, claude, "toolName", "providerToolName")
+	}
+	encoded, err := json.Marshal(detail)
+	if err != nil {
+		return nil
+	}
+	return encoded
 }
 
 // UnstableCreateElicitation bridges ACP's structured input request into AO's
@@ -137,12 +192,24 @@ func (c *conversation) UnstableCreateElicitation(
 		return acpsdk.NewUnstableCreateElicitationResponseCancel(), errors.New("ACP elicitation has no mode")
 	}
 
+	response, err := c.RequestInput(ctx, request)
+	if err != nil {
+		return acpsdk.NewUnstableCreateElicitationResponseCancel(), err
+	}
+	return acpInputResponse(response), nil
+}
+
+// RequestInput parks a provider extension on AO's durable structured-input flow.
+func (c *conversation) RequestInput(
+	ctx context.Context,
+	request ports.ChatInputRequest,
+) (ports.ChatInputResponse, error) {
 	requestID := uuid.NewString()
 	parked := &parkedInput{request: request, result: make(chan ports.ChatInputResponse, 1)}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return acpsdk.NewUnstableCreateElicitationResponseCancel(), nil
+		return ports.ChatInputResponse{Action: ports.ChatInputActionCancel}, nil
 	}
 	c.pendingInputs[requestID] = parked
 	turnID := c.activeTurn
@@ -156,16 +223,24 @@ func (c *conversation) UnstableCreateElicitation(
 	timer := timeAfter(approvalWait)
 	select {
 	case response := <-parked.result:
-		return acpInputResponse(response), nil
+		return response, nil
 	case <-ctx.Done():
 		c.discardInput(requestID)
 		c.emit(ports.ChatEvent{Kind: ports.ChatEventInputResolved, RequestID: requestID})
-		return acpsdk.NewUnstableCreateElicitationResponseCancel(), nil
+		return ports.ChatInputResponse{Action: ports.ChatInputActionCancel}, nil
 	case <-timer:
 		c.discardInput(requestID)
 		c.emit(ports.ChatEvent{Kind: ports.ChatEventInputResolved, RequestID: requestID})
-		return acpsdk.NewUnstableCreateElicitationResponseCancel(), nil
+		return ports.ChatInputResponse{Action: ports.ChatInputActionCancel}, nil
 	}
+}
+
+// UpdatePlan publishes a provider extension plan on the active AO turn.
+func (c *conversation) UpdatePlan(plan *domain.ConversationPlan) {
+	c.mu.Lock()
+	turnID := c.activeTurn
+	c.mu.Unlock()
+	c.emit(ports.ChatEvent{Kind: ports.ChatEventPlanUpdated, ProviderTurnID: turnID, Plan: plan})
 }
 
 func (c *conversation) ResolveInput(
@@ -575,6 +650,20 @@ func (c *conversation) toolEvent(turnID string, tool *toolState, completed bool)
 		copyDetail(detailMap, terminal, "exit_code", "exitCode")
 		copyDetail(detailMap, terminal, "signal", "signal")
 	}
+	if activityKindFromTool(tool.kind) == domain.ActivityKindCommand {
+		if rawCommand := rawCommandFromInput(tool.rawInput); rawCommand != "" {
+			// The neutral command-detail contract (`detail.command`) is what the
+			// chat timeline renders as the row's subject. rawInput is a
+			// provider-shaped object (claude-code Bash: {"command": "..."}); the
+			// codex driver sets this key directly, and ACP-backed harnesses must
+			// too or the UI can only ever say "Ran command".
+			detailMap["command"] = commanddetail.UnwrapShell(rawCommand)
+			// Keep the exact provider value beside the display form. The timeline is
+			// an audit surface, so callers must be able to recover what actually ran
+			// even when a provider wraps it in a shell invocation.
+			detailMap["rawCommand"] = rawCommand
+		}
+	}
 	detail, _ := json.Marshal(detailMap)
 	status := activityStatusFromTool(tool.status)
 	kind := ports.ChatEventActivityStarted
@@ -620,6 +709,25 @@ func toolOutputText(raw any) string {
 		return ""
 	}
 	return string(encoded)
+}
+
+// rawCommandFromInput extracts the verbatim shell command from a tool's
+// provider-defined rawInput so execute activities can carry AO's neutral command
+// detail without making the provider object itself part of that contract.
+// Providers wrap the command differently (claude-code Bash uses
+// {"command": "..."}); anything unrecognizable stays empty rather than putting
+// a provider DTO on the wire as if it were the command.
+func rawCommandFromInput(raw any) string {
+	value, ok := raw.(map[string]any)
+	if !ok {
+		return ""
+	}
+	for _, key := range []string{"command", "cmd"} {
+		if text, ok := value[key].(string); ok && strings.TrimSpace(text) != "" {
+			return text
+		}
+	}
+	return ""
 }
 
 func parentToolUseID(meta map[string]any) string {

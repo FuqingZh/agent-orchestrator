@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { typeInLexicalEditor } from "../../test/lexical";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ChatWorkspace } from "./ChatWorkspace";
-import { HumanMessage, OriginMessage } from "./ChatTimelineItems";
+import { ChatWorkspace, promptSpacerHeight, promptTopInset } from "./ChatWorkspace";
+import { AssistantMessage, HumanMessage, OriginMessage } from "./ChatTimelineItems";
 import {
 	chatFixture,
 	chatFixtureEmpty,
@@ -13,20 +14,81 @@ import {
 } from "../../lib/chat-fixture";
 import type { ConversationMessage, ConversationSnapshot } from "../../types/conversation";
 import { setApiBaseUrl } from "../../lib/api-client";
+import { useUiStore } from "../../stores/ui-store";
+import type { WorkspaceSession } from "../../types/workspace";
 
 const writeText = vi.fn(async (_text: string) => undefined);
 const menuAction = vi.fn(async (_action: string) => undefined);
+const previousTabListeners = new Set<() => void>();
+const nextTabListeners = new Set<() => void>();
+const closeShellTerminalListeners = new Set<() => void>();
+const closeShellTerminalShortcutStates: boolean[] = [];
+type TerminalPaneTestProps = {
+	fontSize?: number;
+	isFullscreen?: boolean;
+	onChangeFontSize?: (delta: number) => void;
+	onToggleFullscreen?: () => Promise<void> | void;
+};
+const terminalPaneState = vi.hoisted(() => ({
+	props: undefined as TerminalPaneTestProps | undefined,
+}));
 
 vi.mock("../../lib/bridge", () => ({
 	aoBridge: {
+		app: {
+			onPreviousTabShortcut: (listener: () => void) => {
+				previousTabListeners.add(listener);
+				return () => previousTabListeners.delete(listener);
+			},
+			onNextTabShortcut: (listener: () => void) => {
+				nextTabListeners.add(listener);
+				return () => nextTabListeners.delete(listener);
+			},
+			onCloseShellTerminalShortcut: (listener: () => void) => {
+				closeShellTerminalListeners.add(listener);
+				return () => closeShellTerminalListeners.delete(listener);
+			},
+			setCloseShellTerminalShortcutEnabled: (enabled: boolean) => {
+				closeShellTerminalShortcutStates.push(enabled);
+			},
+		},
 		clipboard: { writeText: (text: string) => writeText(text) },
 		menu: { action: (action: string) => menuAction(action) },
 	},
 }));
 
+vi.mock("../TerminalPane", () => ({
+	TerminalPane: (props: NonNullable<typeof terminalPaneState.props>) => {
+		terminalPaneState.props = props;
+		return <div data-testid="terminal-pane" />;
+	},
+}));
+
+vi.mock("../../lib/platform", () => ({
+	isMacPlatform: () => true,
+	isLinuxPlatform: () => false,
+	isWindowsPlatform: () => false,
+}));
+
 /** A refetch: identical content, all-new objects, which is what JSON parsing gives. */
 function poll(snapshot: ConversationSnapshot): ConversationSnapshot {
 	return structuredClone(snapshot);
+}
+
+function idleSnapshot(snapshot: ConversationSnapshot = chatFixture): ConversationSnapshot {
+	return {
+		...snapshot,
+		controller: { state: "ready" },
+		items: snapshot.items.filter(
+			(item) =>
+				!(item.kind === "activity" && item.activityKind === "approval" && item.status === "pending"),
+		),
+		turns: snapshot.turns.map((turn) =>
+			turn.state === "running"
+				? { ...turn, state: "completed" as const, completedAt: turn.requestedAt }
+				: turn,
+		),
+	};
 }
 
 /** jsdom has no layout, so the scroller's geometry has to be stated. */
@@ -43,7 +105,14 @@ function stubGeometry(node: HTMLElement, { scrollHeight, clientHeight, scrollTop
 beforeEach(() => {
 	writeText.mockClear();
 	menuAction.mockClear();
+	previousTabListeners.clear();
+	nextTabListeners.clear();
+	closeShellTerminalListeners.clear();
+	closeShellTerminalShortcutStates.length = 0;
+	terminalPaneState.props = undefined;
+	window.localStorage.clear();
 	setApiBaseUrl("http://127.0.0.1:3001");
+	useUiStore.setState({ isSidebarOpen: true, inspectorSessions: {} });
 });
 
 afterEach(() => setApiBaseUrl(null));
@@ -61,6 +130,19 @@ function humanMessage(text: string): ConversationMessage {
 		createdAt: "2026-08-08T00:00:00Z",
 	};
 }
+
+const chatSession = {
+	id: chatFixture.sessionId,
+	workspaceId: "project-1",
+	workspaceName: "agent-orchestrator",
+	title: "Reviewer chat",
+	provider: "codex",
+	kind: "worker",
+	mode: "chat",
+	status: "working",
+	updatedAt: "2026-08-15T00:00:00Z",
+	prs: [],
+} satisfies WorkspaceSession;
 
 describe("HumanMessage attachments", () => {
 	function renderImageAttachment(header: string, name: string) {
@@ -142,7 +224,58 @@ describe("HumanMessage attachments", () => {
 	});
 });
 
+describe("Chat message timestamps", () => {
+	it("exposes user and assistant sent times as 24-hour hover labels", () => {
+		const today = new Date().toISOString();
+		const user = { ...humanMessage("user message"), createdAt: today };
+		const assistant = {
+			...user,
+			id: "assistant-message",
+			role: "assistant",
+			origin: "provider",
+			text: "assistant message",
+		} satisfies ConversationMessage;
+		render(
+			<>
+				<HumanMessage message={user} sessionId="ao-1" />
+				<AssistantMessage message={assistant} showCopy />
+			</>,
+		);
+
+		expect(screen.getAllByLabelText(/^Sent \d{2}:\d{2}$/)).toHaveLength(2);
+	});
+
+	it("labels yesterday and older messages with calendar dates", () => {
+		const now = new Date();
+		const relativeDate = (daysAgo: number) => {
+			const date = new Date(now);
+			date.setDate(date.getDate() - daysAgo);
+			return date.toISOString();
+		};
+		const messages = [
+			{ ...humanMessage("yesterday"), id: "yesterday", createdAt: relativeDate(1) },
+			{ ...humanMessage("older"), id: "older", createdAt: relativeDate(3) },
+		];
+		render(
+			<>
+				{messages.map((message) => (
+					<HumanMessage key={message.id} message={message} sessionId="ao-1" />
+				))}
+			</>,
+		);
+
+		expect(screen.getByLabelText(/^Sent Yesterday · \d{2}:\d{2}$/)).toBeInTheDocument();
+		expect(screen.getByLabelText(/^Sent [A-Z][a-z]{2} \d{1,2}, \d{4}$/)).toBeInTheDocument();
+	});
+});
+
 describe("ChatWorkspace timeline", () => {
+	it("makes composer and history controls inert while a durable agent switch owns input", () => {
+		render(<ChatWorkspace snapshot={idleSnapshot()} agentInputDisabled />);
+
+		expect(screen.getByTestId("chat-conversation-panel")).toHaveAttribute("inert");
+	});
+
 	it("uses the shared session topbar chrome for workers and orchestrators", () => {
 		const view = render(<ChatWorkspace snapshot={chatFixture} sessionRole="worker" />);
 
@@ -158,35 +291,405 @@ describe("ChatWorkspace timeline", () => {
 		expect(screen.getByTestId("session-action-region")).toBeInTheDocument();
 	});
 
-	it("keeps chat font controls scoped to the chat instead of native page zoom", () => {
-		render(<ChatWorkspace snapshot={chatFixture} />);
+	it("clears the fixed titlebar nav when the sidebar is collapsed, like the terminal session", () => {
+		useUiStore.setState({ isSidebarOpen: false });
+		const { rerender } = render(<ChatWorkspace snapshot={chatFixture} />);
 
-		fireEvent.click(screen.getByRole("button", { name: "Decrease font size" }));
-		fireEvent.click(screen.getByRole("button", { name: "Increase font size" }));
+		expect(screen.getByTestId("session-terminal-region")).toHaveClass(
+			"session-topbar-titlebar-clearance-mac",
+		);
 
-		expect(menuAction).not.toHaveBeenCalled();
+		useUiStore.setState({ isSidebarOpen: true });
+		rerender(<ChatWorkspace snapshot={chatFixture} />);
+
+		expect(screen.getByTestId("session-terminal-region")).not.toHaveClass(
+			"session-topbar-titlebar-clearance-mac",
+		);
 	});
 
-	it("starts chat text at 12px and updates its scoped font size with the controls", () => {
+	it("leaves new-terminal and display controls out of the chat strip, like the terminal session", () => {
+		render(<ChatWorkspace snapshot={chatFixture} onOpenShell={vi.fn()} />);
+
+		const terminalRegion = screen.getByTestId("session-terminal-region");
+		expect(terminalRegion).toContainElement(screen.getByRole("tablist", { name: "Chat tabs" }));
+		expect(terminalRegion).not.toContainElement(screen.queryByRole("button", { name: "New terminal" }));
+		expect(screen.queryByRole("toolbar", { name: "Chat display controls" })).not.toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "Decrease font size" })).not.toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "Fullscreen" })).not.toBeInTheDocument();
+	});
+
+	it("starts chat text at 14px without a topbar font control", () => {
 		render(<ChatWorkspace snapshot={chatFixture} />);
 		const chat = screen.getByLabelText("Chat");
 
-		expect(screen.getByLabelText("Chat font size: 12 pixels")).toHaveTextContent("12px");
-		expect(chat.style.getPropertyValue("--chat-font-size")).toBe("12px");
-
-		fireEvent.click(screen.getByRole("button", { name: "Increase font size" }));
-		expect(screen.getByLabelText("Chat font size: 13 pixels")).toHaveTextContent("13px");
-		expect(chat.style.getPropertyValue("--chat-font-size")).toBe("13px");
-
-		fireEvent.click(screen.getByRole("button", { name: "Decrease font size" }));
-		expect(screen.getByLabelText("Chat font size: 12 pixels")).toHaveTextContent("12px");
-		expect(chat.style.getPropertyValue("--chat-font-size")).toBe("12px");
+		expect(chat.style.getPropertyValue("--chat-font-size")).toBe("14px");
 	});
 
 	it("keeps the composer aligned to the readable conversation width", () => {
-		render(<ChatWorkspace snapshot={chatFixture} />);
+		render(<ChatWorkspace snapshot={idleSnapshot(chatFixtureSettled)} />);
 		const composer = screen.getByLabelText("Message the agent").closest("form");
 		expect(composer?.parentElement).toHaveClass("mx-auto", "w-full", "max-w-3xl");
+	});
+
+	it("shows live working state inline with the current turn while the composer owns the stop action", async () => {
+		const user = userEvent.setup();
+		const onInterrupt = vi.fn();
+		const snapshot = structuredClone(chatFixture);
+		snapshot.items = snapshot.items.filter(
+			(item) => !(item.kind === "activity" && item.activityKind === "approval" && item.status === "pending"),
+		);
+
+		render(<ChatWorkspace snapshot={snapshot} onInterrupt={onInterrupt} />);
+
+		const status = screen.getByTestId("live-turn-status");
+		expect(screen.getByRole("log", { name: "Conversation" })).toContainElement(status);
+		expect(status).toHaveClass("min-h-6", "px-1");
+		expect(status).not.toHaveClass("border", "bg-surface", "rounded-md");
+		expect(status).toHaveTextContent(/^Working for /);
+		expect(within(status).queryByRole("button")).not.toBeInTheDocument();
+
+		const stop = screen.getByRole("button", { name: "Stop turn" });
+		expect(screen.getByLabelText("Message the agent").closest("form")).toContainElement(stop);
+		await user.click(stop);
+		expect(onInterrupt).toHaveBeenCalledOnce();
+	});
+
+	it("interrupts the active turn when Escape is pressed", () => {
+		const onInterrupt = vi.fn();
+		const snapshot = structuredClone(chatFixture);
+		snapshot.items = snapshot.items.filter(
+			(item) => !(item.kind === "activity" && item.activityKind === "approval" && item.status === "pending"),
+		);
+
+		render(<ChatWorkspace snapshot={snapshot} onInterrupt={onInterrupt} />);
+		fireEvent.keyDown(screen.getByLabelText("Message the agent"), { key: "Escape" });
+
+		expect(onInterrupt).toHaveBeenCalledOnce();
+	});
+
+	it("focuses the composer from conversation whitespace but preserves button focus", async () => {
+		const user = userEvent.setup();
+		const snapshot = structuredClone(chatFixture);
+		snapshot.items = snapshot.items.filter(
+			(item) => !(item.kind === "activity" && item.activityKind === "approval" && item.status === "pending"),
+		);
+
+		render(<ChatWorkspace snapshot={snapshot} onInterrupt={vi.fn()} />);
+		const composer = screen.getByLabelText("Message the agent");
+		await user.click(screen.getByRole("log", { name: "Conversation" }));
+		expect(document.activeElement).toBe(composer);
+
+		const stop = screen.getByRole("button", { name: "Stop turn" });
+		await user.click(stop);
+		expect(document.activeElement).toBe(stop);
+	});
+
+	it("does not steal focus from a text selection in the conversation", () => {
+		const snapshot = structuredClone(chatFixture);
+		snapshot.items = snapshot.items.filter(
+			(item) => !(item.kind === "activity" && item.activityKind === "approval" && item.status === "pending"),
+		);
+		render(<ChatWorkspace snapshot={snapshot} onInterrupt={vi.fn()} />);
+
+		const selection = window.getSelection();
+		const range = document.createRange();
+		const text = screen.getByRole("log", { name: "Conversation" }).querySelector("p")?.firstChild;
+		expect(text).not.toBeNull();
+		range.setStart(text as Text, 0);
+		range.setEnd(text as Text, Math.min(4, text?.textContent?.length ?? 0));
+		selection?.removeAllRanges();
+		selection?.addRange(range);
+
+		fireEvent.click(screen.getByRole("log", { name: "Conversation" }));
+		expect(selection?.isCollapsed).toBe(false);
+	});
+
+	it("does not interrupt while an elicitation is open", () => {
+		const onInterrupt = vi.fn();
+		const snapshot = structuredClone(chatFixture);
+		snapshot.turns[0] = { ...snapshot.turns[0], state: "running" };
+		snapshot.items = snapshot.items.filter(
+			(item) => !(item.kind === "activity" && item.activityKind === "approval" && item.status === "pending"),
+		);
+		snapshot.items.push({
+			kind: "activity",
+			id: "input-1",
+			sequence: 100,
+			revision: 1,
+			turnId: "turn-1",
+			activityKind: "user_input",
+			status: "pending",
+			summary: "Choose a direction",
+			requestId: "input-1",
+			detail: { inputMode: "form", message: "Choose a direction" },
+			createdAt: "2026-08-24T00:00:00Z",
+		});
+		render(<ChatWorkspace snapshot={snapshot} onInterrupt={onInterrupt} />);
+		fireEvent.keyDown(screen.getByLabelText("Message the agent"), { key: "Escape" });
+		expect(onInterrupt).not.toHaveBeenCalled();
+	});
+
+	it("does not interrupt while a menu is open", () => {
+		const onInterrupt = vi.fn();
+		const snapshot = structuredClone(chatFixture);
+		snapshot.turns[0] = { ...snapshot.turns[0], state: "running" };
+		snapshot.items = snapshot.items.filter(
+			(item) => !(item.kind === "activity" && item.activityKind === "approval" && item.status === "pending"),
+		);
+		render(<ChatWorkspace snapshot={snapshot} onInterrupt={onInterrupt} />);
+		const menu = document.createElement("div");
+		menu.setAttribute("role", "menu");
+		menu.setAttribute("data-state", "open");
+		document.body.appendChild(menu);
+		fireEvent.keyDown(screen.getByLabelText("Message the agent"), { key: "Escape" });
+		expect(onInterrupt).not.toHaveBeenCalled();
+		menu.remove();
+	});
+
+	it("moves a pending approval into the chat composer", async () => {
+		const user = userEvent.setup();
+		const onDecide = vi.fn();
+		const snapshot = structuredClone(chatFixture);
+		snapshot.items.push({
+			kind: "activity",
+			id: "approval-1",
+			sequence: 99,
+			revision: 1,
+			turnId: "turn-2",
+			activityKind: "approval",
+			status: "pending",
+			summary: "Run command",
+			requestId: "approval-1",
+			decisions: [
+				{ id: "deny", label: "Deny", kind: "reject_once" },
+				{ id: "allow_once", label: "Allow Once", kind: "allow_once" },
+				{ id: "always_allow", label: "Always Allow", kind: "allow_always" },
+			],
+			detail: { command: "npm test" },
+			createdAt: "2026-08-08T00:00:00Z",
+		});
+
+		render(<ChatWorkspace snapshot={snapshot} onDecide={onDecide} onInterrupt={vi.fn()} />);
+
+		expect(screen.getByRole("alert")).toHaveTextContent("The agent is waiting for your decision.");
+		expect(screen.getByText("Do you want to run this command?")).toBeInTheDocument();
+		expect(screen.queryByText("Waiting for your decision")).not.toBeInTheDocument();
+		expect(screen.queryByText(/^Working for /)).not.toBeInTheDocument();
+		const approval = screen.getByRole("group", { name: "Approval request approval-1" });
+		const composer = approval.closest("form");
+		expect(composer).toHaveClass("cursor-chat-composer", "border-border-strong");
+		expect(screen.getByRole("log", { name: "Conversation" })).not.toContainElement(approval);
+		expect(screen.queryByLabelText("Message the agent")).not.toBeInTheDocument();
+		expect(within(approval).queryByText("Terminal")).not.toBeInTheDocument();
+		expect(within(approval).getByRole("button", { name: /Deny/ })).toHaveTextContent("DenyEsc");
+		expect(within(approval).getByRole("button", { name: /Allow once/ })).toBeInTheDocument();
+		expect(within(approval).getByRole("button", { name: "More approval options" })).toBeInTheDocument();
+		expect(within(approval).queryByRole("button", { name: "Allow Once" })).not.toBeInTheDocument();
+		expect(within(approval).queryByRole("button", { name: "Always Allow" })).not.toBeInTheDocument();
+		expect(within(approval).queryByRole("button", { name: "Deny" })).not.toBeInTheDocument();
+		await user.click(within(approval).getByRole("button", { name: "More approval options" }));
+		await user.keyboard("{Escape}");
+		expect(onDecide).not.toHaveBeenCalled();
+
+		approval.focus();
+		fireEvent.keyDown(approval, { key: "Enter" });
+		expect(onDecide).toHaveBeenCalledWith("approval-1", "allow_once");
+		fireEvent.keyDown(approval, { key: "Escape" });
+		expect(onDecide).toHaveBeenCalledWith("approval-1", "deny");
+		onDecide.mockClear();
+
+		const deny = within(approval).getByRole("button", { name: /Deny/ });
+		deny.focus();
+		fireEvent.keyDown(deny, { key: "Enter" });
+		expect(onDecide).not.toHaveBeenCalled();
+		fireEvent.click(deny);
+		expect(onDecide).toHaveBeenCalledWith("approval-1", "deny");
+		onDecide.mockClear();
+
+		document.body.focus();
+		fireEvent.keyDown(window, { key: "Enter" });
+		expect(onDecide).not.toHaveBeenCalled();
+
+		await user.click(within(approval).getByRole("button", { name: /Allow once/ }));
+		expect(onDecide).toHaveBeenCalledWith("approval-1", "allow_once");
+
+		await user.click(within(approval).getByRole("button", { name: "More approval options" }));
+		await user.click(screen.getByRole("menuitem", { name: "Always allow this command" }));
+		expect(onDecide).toHaveBeenCalledWith("approval-1", "always_allow");
+	});
+
+	it("shows an unbound pending approval in the composer", () => {
+		const snapshot = structuredClone(chatFixture);
+		snapshot.items.push({
+			kind: "activity",
+			id: "approval-unbound",
+			sequence: 100,
+			revision: 1,
+			activityKind: "approval",
+			status: "pending",
+			summary: "Run command",
+			requestId: "0",
+			decisions: [
+				{ id: "cancel", label: "Cancel", kind: "reject_once" },
+				{ id: "accept", label: "Approve", kind: "allow_once" },
+			],
+			detail: { command: "touch /tmp/marker" },
+			createdAt: "2026-08-08T00:00:00Z",
+		});
+
+		render(<ChatWorkspace snapshot={snapshot} onDecide={vi.fn()} onInterrupt={vi.fn()} />);
+
+		const approval = screen.getByRole("group", { name: "Approval request 0" });
+		expect(approval.closest("form")).toHaveClass("cursor-chat-composer");
+		expect(screen.queryByLabelText("Message the agent")).not.toBeInTheDocument();
+	});
+
+	it("uses ACP edit metadata and semantic kinds instead of guessing opaque labels", () => {
+		const onDecide = vi.fn();
+		const snapshot = structuredClone(chatFixture);
+		snapshot.items.push({
+			kind: "activity",
+			id: "approval-edit",
+			sequence: 101,
+			revision: 1,
+			turnId: "turn-2",
+			activityKind: "approval",
+			status: "pending",
+			summary: "Write marker.txt",
+			requestId: "opaque-request",
+			decisions: [
+				{ id: "option-a", label: "Einmal", kind: "allow_once" },
+				{ id: "option-b", label: "Nein", kind: "reject_once" },
+				{ id: "option-c", label: "Immer", kind: "allow_always" },
+			],
+			detail: { subjectKind: "file_change", toolKind: "edit" },
+			createdAt: "2026-08-08T00:00:00Z",
+		});
+
+		render(<ChatWorkspace snapshot={snapshot} onDecide={onDecide} onInterrupt={vi.fn()} />);
+
+		expect(screen.getByText("Do you want to allow these file changes?")).toBeInTheDocument();
+		expect(screen.queryByText("Do you want to run this command?")).not.toBeInTheDocument();
+		const approval = screen.getByRole("group", { name: "Approval request opaque-request" });
+		approval.focus();
+		fireEvent.keyDown(approval, { key: "Enter" });
+		expect(onDecide).toHaveBeenCalledWith("opaque-request", "option-a");
+	});
+
+	it("requires an explicit click for decisions without a semantic kind", () => {
+		const onDecide = vi.fn();
+		const snapshot = structuredClone(chatFixture);
+		snapshot.items.push({
+			kind: "activity",
+			id: "approval-unknown",
+			sequence: 102,
+			revision: 1,
+			turnId: "turn-2",
+			activityKind: "approval",
+			status: "pending",
+			summary: "Unknown provider decision",
+			requestId: "unknown-request",
+			decisions: [
+				{ id: "acceptWithDifferentSemantics", label: "acceptWithDifferentSemantics" },
+				{ id: "cancel", label: "Cancel", kind: "reject_once" },
+			],
+			detail: { subjectKind: "command" },
+			createdAt: "2026-08-08T00:00:00Z",
+		});
+
+		render(<ChatWorkspace snapshot={snapshot} onDecide={onDecide} onInterrupt={vi.fn()} />);
+
+		const approval = screen.getByRole("group", { name: "Approval request unknown-request" });
+		expect(within(approval).queryByRole("button", { name: /Allow once/ })).not.toBeInTheDocument();
+		const providerDecision = within(approval).getByRole("button", {
+			name: "acceptWithDifferentSemantics",
+		});
+
+		approval.focus();
+		fireEvent.keyDown(approval, { key: "Enter" });
+		expect(onDecide).not.toHaveBeenCalled();
+
+		fireEvent.click(providerDecision);
+		expect(onDecide).toHaveBeenCalledWith("unknown-request", "acceptWithDifferentSemantics");
+	});
+
+	it.each([
+		["accept", "Approved"],
+		["acceptWithExecpolicyAmendment", "Approved and remembered"],
+		["cancel", "Cancelled"],
+	] as const)("keeps a resolved %s approval compact and explicit", (decision, label) => {
+		const snapshot = structuredClone(chatFixture);
+		snapshot.items = [
+			{
+				kind: "activity",
+				id: "approval-resolved-1",
+				sequence: 99,
+				revision: 2,
+				turnId: "turn-2",
+				activityKind: "approval",
+				status: "resolved",
+				summary: "Run gh pr create --base main --head ao/example",
+				requestId: "approval-resolved-1",
+				detail: { decision },
+				createdAt: "2026-08-08T00:00:00Z",
+			},
+		];
+
+		render(<ChatWorkspace snapshot={snapshot} />);
+
+		expect(screen.getByText(label)).toBeInTheDocument();
+		expect(screen.getByText("Run gh pr create --base main --head ao/example")).toBeInTheDocument();
+		expect(screen.queryByText(/req approval-resolved-1/)).not.toBeInTheDocument();
+		expect(screen.queryByText("Already answered. This card is kept for the record.")).not.toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+	});
+
+	it("uses the preserved semantic kind for an opaque resolved decision", () => {
+		const snapshot = structuredClone(chatFixture);
+		snapshot.items = [
+			{
+				kind: "activity",
+				id: "approval-resolved-opaque",
+				sequence: 99,
+				revision: 2,
+				turnId: "turn-2",
+				activityKind: "approval",
+				status: "resolved",
+				summary: "Opaque provider decision",
+				requestId: "approval-resolved-opaque",
+				decisions: [{ id: "option-b", label: "Nein", kind: "reject_once" }],
+				detail: { decision: "option-b" },
+				createdAt: "2026-08-08T00:00:00Z",
+			},
+		];
+
+		render(<ChatWorkspace snapshot={snapshot} />);
+
+		expect(screen.getByText("Cancelled")).toBeInTheDocument();
+		expect(screen.queryByText("Resolved")).not.toBeInTheDocument();
+	});
+
+	it("does not describe an expired approval as approved", () => {
+		const snapshot = structuredClone(chatFixture);
+		snapshot.items = [
+			{
+				kind: "activity",
+				id: "approval-expired-1",
+				sequence: 99,
+				revision: 2,
+				turnId: "turn-2",
+				activityKind: "approval",
+				status: "failed",
+				summary: "Run npm test",
+				requestId: "approval-expired-1",
+				createdAt: "2026-08-08T00:00:00Z",
+			},
+		];
+
+		render(<ChatWorkspace snapshot={snapshot} />);
+
+		expect(screen.getByText("Approval expired")).toBeInTheDocument();
+		expect(screen.queryByText("Approved")).not.toBeInTheDocument();
 	});
 
 	it("lets readers select conversation text", () => {
@@ -253,6 +756,9 @@ describe("ChatWorkspace timeline", () => {
 	});
 
 	it("provides an interactive conversation minimap", () => {
+		useUiStore.setState({
+			inspectorSessions: { "ao-long": { isOpen: false, view: "summary" } },
+		});
 		render(<ChatWorkspace snapshot={chatFixtureLongHistory(8)} />);
 		const log = screen.getByRole("log");
 		const scrollbar = screen.getByRole("scrollbar", { name: "Conversation scrollbar" });
@@ -266,7 +772,7 @@ describe("ChatWorkspace timeline", () => {
 		);
 		expect(markers.length).toBeGreaterThan(1);
 		expect(Number.parseFloat(markers[1]!.style.top) - Number.parseFloat(markers[0]!.style.top)).toBeLessThanOrEqual(
-			18,
+			8,
 		);
 
 		fireEvent.wheel(scrollbar, { deltaY: 200 });
@@ -278,7 +784,24 @@ describe("ChatWorkspace timeline", () => {
 		expect(scrollbar).toHaveAttribute("aria-valuenow", "100");
 	});
 
+	it("hides conversation minimap markers while the inspector is open", () => {
+		useUiStore.setState({
+			inspectorSessions: { "ao-long": { isOpen: true, view: "summary" } },
+		});
+		render(<ChatWorkspace snapshot={chatFixtureLongHistory(8)} />);
+		const log = screen.getByRole("log");
+		const scrollbar = screen.getByRole("scrollbar", { name: "Conversation scrollbar" });
+		stubGeometry(log, { scrollHeight: 4000, clientHeight: 800, scrollTop: 1000 });
+		stubGeometry(scrollbar, { scrollHeight: 800, clientHeight: 800, scrollTop: 0 });
+		fireEvent.scroll(log);
+
+		expect(scrollbar.querySelectorAll("[data-chat-scroll-marker]")).toHaveLength(0);
+	});
+
 	it("previews the request and response for a hovered conversation marker", () => {
+		useUiStore.setState({
+			inspectorSessions: { "ao-long": { isOpen: false, view: "summary" } },
+		});
 		render(<ChatWorkspace snapshot={chatFixtureLongHistory(4)} />);
 		const log = screen.getByRole("log");
 		const scrollbar = screen.getByRole("scrollbar", { name: "Conversation scrollbar" });
@@ -306,10 +829,51 @@ describe("ChatWorkspace timeline", () => {
 		expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
 	});
 
-	it("explains itself instead of showing an empty scroller", () => {
+	it("limits conversation minimap navigation to human prompts", () => {
+		const snapshot = structuredClone(chatFixtureLongHistory(2));
+		snapshot.items.splice(1, 0, {
+			kind: "activity",
+			id: "loose-status",
+			sequence: 1.5,
+			revision: 1,
+			activityKind: "system",
+			status: "completed",
+			summary: "Automatic compaction completed",
+			createdAt: "2026-08-08T00:00:00Z",
+		});
+		useUiStore.setState({
+			inspectorSessions: { [snapshot.sessionId]: { isOpen: false, view: "summary" } },
+		});
+		render(<ChatWorkspace snapshot={snapshot} />);
+		const log = screen.getByRole("log");
+		const scrollbar = screen.getByRole("scrollbar", { name: "Conversation scrollbar" });
+		stubGeometry(log, { scrollHeight: 1800, clientHeight: 600, scrollTop: 0 });
+		stubGeometry(scrollbar, { scrollHeight: 600, clientHeight: 600, scrollTop: 0 });
+		fireEvent.scroll(log);
+
+		const markers = Array.from(
+			scrollbar.querySelectorAll<HTMLElement>("[data-chat-scroll-marker]"),
+		);
+		expect(markers).toHaveLength(2);
+		fireEvent.pointerEnter(markers[1]!);
+		expect(screen.getByRole("tooltip")).not.toHaveTextContent("Automatic compaction completed");
+	});
+
+	it("centers the composer on an empty conversation instead of a starter blurb", () => {
 		render(<ChatWorkspace snapshot={chatFixtureEmpty} />);
-		expect(screen.getByText("Start the conversation")).toBeInTheDocument();
+		expect(screen.queryByText("Start the conversation")).not.toBeInTheDocument();
 		expect(screen.queryByRole("log")).not.toBeInTheDocument();
+		expect(screen.getByLabelText("Message the agent")).toBeInTheDocument();
+		expect(
+			screen.getByTestId("chat-conversation-panel").querySelector("[data-composer-placement='center']"),
+		).not.toBeNull();
+	});
+
+	it("docks the composer once the conversation has content", () => {
+		render(<ChatWorkspace snapshot={chatFixture} />);
+		expect(
+			screen.getByTestId("chat-conversation-panel").querySelector("[data-composer-placement='dock']"),
+		).not.toBeNull();
 	});
 
 	it("keeps a turn as one block, positioned by its first item", () => {
@@ -342,12 +906,9 @@ describe("ChatWorkspace timeline", () => {
 		stubGeometry(log, { scrollHeight: 4000, clientHeight: 800, scrollTop: 100 });
 		log.dispatchEvent(new Event("scroll"));
 		const jump = await screen.findByRole("button", { name: /jump to latest/i });
-		expect(jump).toHaveClass(
-			"bg-raised",
-			"dark:bg-raised",
-			"hover:bg-surface",
-			"dark:hover:bg-surface",
-		);
+		expect(jump).toHaveAttribute("title", "Jump to latest");
+		expect(jump).not.toHaveTextContent("Jump to latest");
+		expect(jump).toHaveClass("rounded-full", "size-12", "bg-raised", "dark:bg-raised");
 		expect(jump).not.toHaveClass("dark:bg-transparent");
 		expect(jump).not.toHaveClass("dark:hover:bg-input/30");
 
@@ -380,6 +941,70 @@ describe("ChatWorkspace timeline", () => {
 
 		rerender(<ChatWorkspace snapshot={{ ...poll(snapshot), latestSequence: 999 }} />);
 		expect(log.scrollTop).toBe(4000);
+	});
+
+	it("keeps a trailing spacer so a dropped prompt can sit near the top", async () => {
+		const snapshot = chatFixtureSettled;
+		const { rerender } = render(<ChatWorkspace snapshot={snapshot} />);
+		const log = screen.getByRole("log");
+		const spacer = screen.getByTestId("chat-prompt-spacer");
+		const anchors = log.querySelectorAll<HTMLElement>("[data-chat-scroll-anchor]");
+		const anchor = anchors[anchors.length - 1];
+		expect(anchor).toBeTruthy();
+
+		const contentHeight = 240;
+		Object.defineProperty(spacer, "offsetHeight", {
+			configurable: true,
+			get: () => Number.parseFloat(spacer.style.height || "0") || 0,
+		});
+		Object.defineProperty(log, "clientHeight", { configurable: true, value: 800 });
+		Object.defineProperty(log, "scrollHeight", {
+			configurable: true,
+			get: () => contentHeight + (Number.parseFloat(spacer.style.height || "0") || 0),
+		});
+		Object.defineProperty(log, "scrollTop", { configurable: true, writable: true, value: 0 });
+		log.getBoundingClientRect = () =>
+			({
+				x: 0,
+				y: 0,
+				top: 0,
+				left: 0,
+				bottom: 800,
+				right: 480,
+				width: 480,
+				height: 800,
+				toJSON() {
+					return this;
+				},
+			}) as DOMRect;
+		anchor!.getBoundingClientRect = () =>
+			({
+				x: 0,
+				y: 48,
+				top: 48,
+				left: 0,
+				bottom: 96,
+				right: 480,
+				width: 480,
+				height: 48,
+				toJSON() {
+					return this;
+				},
+			}) as DOMRect;
+
+		await act(async () => {
+			rerender(<ChatWorkspace snapshot={{ ...snapshot, latestSequence: snapshot.latestSequence + 1 }} />);
+		});
+
+		expect(Number.parseFloat(spacer.style.height)).toBe(
+			promptSpacerHeight({
+				viewportHeight: 800,
+				contentHeightWithoutSpacer: contentHeight,
+				anchorOffset: 48,
+				topInset: promptTopInset(800),
+			}),
+		);
+		expect(log.scrollTop).toBe(log.scrollHeight);
 	});
 
 	it("survives a poll without disturbing what the reader opened", async () => {
@@ -431,6 +1056,140 @@ describe("automation reports", () => {
 });
 
 describe("ChatWorkspace message actions", () => {
+	it("copies a human message as the exact text the user sent", async () => {
+		const user = userEvent.setup();
+		render(<ChatWorkspace snapshot={chatFixture} />);
+
+		await user.click(screen.getAllByRole("button", { name: "Copy user message" })[0]!);
+
+		expect(writeText).toHaveBeenCalledTimes(1);
+		expect(writeText).toHaveBeenCalledWith(
+			"Check the worktree state and tell me what changed since the base commit.",
+		);
+	});
+
+	it("edits a human message through the branch endpoint without touching the composer", async () => {
+		const user = userEvent.setup();
+		const onRollback = vi.fn();
+		const onEditMessage = vi.fn(async () => undefined);
+		render(
+			<ChatWorkspace
+				snapshot={idleSnapshot()}
+				onRollback={onRollback}
+				onEditMessage={onEditMessage}
+			/>,
+		);
+		const composer = screen.getByLabelText("Message the agent");
+		await typeInLexicalEditor(composer, "unsent composer draft");
+
+		await user.click(screen.getAllByRole("button", { name: "Edit user message" })[0]!);
+		expect(composer).toHaveTextContent("unsent composer draft");
+
+		const editor = screen.getByRole("textbox", { name: "Edit message" });
+		expect(editor).toHaveFocus();
+		expect(editor).toHaveValue("Check the worktree state and tell me what changed since the base commit.");
+
+		await user.clear(editor);
+		await user.type(editor, "Check worktree state, including staged files.");
+		fireEvent.keyDown(editor, { key: "Enter", metaKey: true });
+
+		await waitFor(() =>
+			expect(onEditMessage).toHaveBeenCalledWith(
+				"turn-1",
+				"Check worktree state, including staged files.",
+			),
+		);
+		expect(onRollback).not.toHaveBeenCalled();
+		expect(composer).toHaveTextContent("unsent composer draft");
+	});
+
+	it("keeps edit available while another turn is active", async () => {
+		const user = userEvent.setup();
+		render(
+			<ChatWorkspace
+				snapshot={chatFixture}
+				onEditMessage={vi.fn(async () => undefined)}
+			/>,
+		);
+
+		const editButtons = screen.getAllByRole("button", { name: "Edit user message" });
+		expect(editButtons.length).toBeGreaterThan(0);
+
+		await user.click(editButtons[0]!);
+		expect(screen.getByRole("textbox", { name: "Edit message" })).toHaveValue(
+			"Check the worktree state and tell me what changed since the base commit.",
+		);
+		expect(screen.getByRole("button", { name: "Send edited message" })).toBeDisabled();
+		expect(screen.getByText("Stop the current turn before branching")).toBeVisible();
+	});
+
+	it("retains the inline draft when branch creation fails", async () => {
+		const user = userEvent.setup();
+		const onEditMessage = vi.fn(async () => {
+			throw new Error("branch failed");
+		});
+		const view = render(
+			<ChatWorkspace
+				snapshot={idleSnapshot()}
+				onEditMessage={onEditMessage}
+				editMessageError="branch failed"
+			/>,
+		);
+
+		await user.click(screen.getAllByRole("button", { name: "Edit user message" })[0]!);
+		const editor = screen.getByRole("textbox", { name: "Edit message" });
+		await user.clear(editor);
+		await user.type(editor, "keep this draft");
+		fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true });
+
+		await waitFor(() => expect(onEditMessage).toHaveBeenCalledWith("turn-1", "keep this draft"));
+		expect(screen.getByRole("textbox", { name: "Edit message" })).toHaveValue("keep this draft");
+		expect(screen.getByRole("alert")).toHaveTextContent("branch failed");
+
+		view.rerender(
+			<ChatWorkspace
+				snapshot={{
+					...idleSnapshot(),
+					activeBranchId: "branch-failed",
+					branchedFromEarlierMessage: true,
+					items: [],
+					turns: [],
+				}}
+				onEditMessage={onEditMessage}
+				editMessageError="branch failed"
+			/>,
+		);
+		expect(screen.getByRole("textbox", { name: "Edit message" })).toHaveValue("keep this draft");
+		expect(screen.getByRole("alert")).toHaveTextContent("branch failed");
+	});
+
+	it("navigates prompt branches and explains that files are unchanged", async () => {
+		const user = userEvent.setup();
+		const onActivateBranch = vi.fn(async () => undefined);
+		const snapshot = {
+			...idleSnapshot(),
+			activeBranchId: "branch-current",
+			branchedFromEarlierMessage: true,
+			branchPoints: [
+				{
+					turnId: "turn-1",
+					position: 2,
+					total: 3,
+					previousBranchId: "branch-previous",
+					nextBranchId: "branch-next",
+				},
+			],
+		};
+		render(<ChatWorkspace snapshot={snapshot} onActivateBranch={onActivateBranch} />);
+
+		expect(screen.getByText("2 / 3")).toBeVisible();
+		await user.click(screen.getByRole("button", { name: "Previous conversation branch" }));
+		expect(onActivateBranch).toHaveBeenCalledWith("branch-previous");
+		expect(
+			screen.getByText("Conversation branched; worktree files were left unchanged."),
+		).toBeVisible();
+	});
+
 	it("copies an assistant message as the markdown the agent wrote", async () => {
 		const user = userEvent.setup();
 		const snapshot = structuredClone(chatFixture);
@@ -462,13 +1221,393 @@ describe("ChatWorkspace message actions", () => {
 		snapshot.items = snapshot.items.filter((item) => item.sequence <= 12);
 		render(<ChatWorkspace snapshot={snapshot} />);
 		// The latest assistant message is mid-stream; half a message is not what the
-		// reader means by "copy this".
-		const streaming = screen.getByLabelText("still writing").closest("div");
-		expect(streaming?.querySelector('[aria-label*="Copy message"]')).toBeNull();
+		// reader means by "copy this", and streaming has no extra visual indicator.
+		expect(screen.queryByLabelText("still writing")).not.toBeInTheDocument();
+		expect(screen.queryByText("Writing…")).not.toBeInTheDocument();
 	});
 
-	it("does not leave a writing caret behind prose followed by tool activity", () => {
+	it("does not show a writing caret while prose is streaming", () => {
 		render(<ChatWorkspace snapshot={chatFixture} />);
 		expect(screen.queryByLabelText("still writing")).not.toBeInTheDocument();
+	});
+});
+
+describe("ChatWorkspace reviewer tabs", () => {
+	const reviewerTerminal = { handleId: "review-1", harness: "codex" };
+	const reviewerTarget = {
+		kind: "reviewer" as const,
+		...reviewerTerminal,
+		sessionId: chatSession.id,
+	};
+
+	it("keeps the chat draft, attachments, edit, and scroll state mounted while Reviewer is selected", async () => {
+		const user = userEvent.setup();
+		const common = {
+			snapshot: idleSnapshot(),
+			session: chatSession,
+			reviewerTerminal,
+			onOpenReviewerTerminal: vi.fn(),
+			onSelectChat: vi.fn(),
+			onEditMessage: vi.fn(async () => undefined),
+			onStageAttachments: vi.fn(async () => []),
+		};
+		const view = render(<ChatWorkspace {...common} />);
+		const composer = screen.getByRole("combobox", { name: "Message the agent" });
+		await typeInLexicalEditor(composer, "unsent reviewer-switch draft");
+		fireEvent.paste(composer, {
+			clipboardData: {
+				files: [new File([new Uint8Array([137, 80, 78, 71])], "review.png", { type: "image/png" })],
+				items: [],
+			},
+		});
+		await waitFor(() => expect(screen.getByLabelText("Remove review.png")).toBeInTheDocument());
+		const attachment = screen.getByLabelText("Remove review.png");
+		await user.click(screen.getAllByRole("button", { name: "Edit user message" })[0]!);
+		const editor = screen.getByRole("textbox", { name: "Edit message" });
+		await user.clear(editor);
+		await user.type(editor, "in-progress branch edit");
+		const timeline = screen.getByRole("log", { name: "Conversation" });
+		stubGeometry(timeline, { scrollHeight: 2_000, clientHeight: 500, scrollTop: 417 });
+
+		view.rerender(<ChatWorkspace {...common} reviewerTarget={reviewerTarget} />);
+
+		expect(composer).toBeInTheDocument();
+		expect(attachment).toBeInTheDocument();
+		expect(editor).toBeInTheDocument();
+		expect(timeline).toBeInTheDocument();
+		expect(screen.getByTestId("chat-conversation-panel")).toHaveAttribute("hidden");
+		expect(screen.getByTestId("chat-conversation-panel")).toHaveAttribute("inert");
+
+		view.rerender(<ChatWorkspace {...common} />);
+
+		expect(screen.getByRole("combobox", { name: "Message the agent" })).toBe(composer);
+		expect(composer).toHaveTextContent("unsent reviewer-switch draft");
+		expect(screen.getByLabelText("Remove review.png")).toBe(attachment);
+		expect(screen.getByRole("textbox", { name: "Edit message" })).toBe(editor);
+		expect(editor).toHaveValue("in-progress branch edit");
+		expect(screen.getByRole("log", { name: "Conversation" })).toBe(timeline);
+		expect(timeline.scrollTop).toBe(417);
+	});
+
+	it("keeps the selected reviewer pane through temporary terminal unavailability", () => {
+		const common = {
+			snapshot: idleSnapshot(),
+			session: chatSession,
+			reviewerTarget,
+			onSelectChat: vi.fn(),
+		};
+		const view = render(<ChatWorkspace {...common} reviewerTerminal={reviewerTerminal} />);
+		expect(screen.getByTestId("chat-reviewer-terminal")).toBeInTheDocument();
+
+		view.rerender(<ChatWorkspace {...common} reviewerTerminal={undefined} />);
+
+		expect(screen.getByTestId("chat-reviewer-terminal")).toBeInTheDocument();
+		expect(screen.queryByRole("tab", { name: "Reviewer" })).not.toBeInTheDocument();
+	});
+
+	it("gives the reviewer terminal working zoom and fullscreen controls", async () => {
+		window.localStorage.setItem("ao.terminal.fontSize", "14");
+		render(
+			<ChatWorkspace
+				snapshot={idleSnapshot()}
+				session={chatSession}
+				reviewerTerminal={reviewerTerminal}
+				reviewerTarget={reviewerTarget}
+			/>,
+		);
+
+		expect(terminalPaneState.props).toMatchObject({ fontSize: 14, isFullscreen: false });
+		expect(terminalPaneState.props?.onChangeFontSize).toEqual(expect.any(Function));
+		expect(terminalPaneState.props?.onToggleFullscreen).toEqual(expect.any(Function));
+
+		act(() => terminalPaneState.props?.onChangeFontSize?.(2));
+		expect(window.localStorage.getItem("ao.terminal.fontSize")).toBe("16");
+		expect(terminalPaneState.props?.fontSize).toBe(16);
+
+		fireEvent.wheel(screen.getByTestId("chat-reviewer-panel"), {
+			ctrlKey: true,
+			deltaY: -80,
+		});
+		expect(window.localStorage.getItem("ao.terminal.fontSize")).toBe("17");
+		expect(terminalPaneState.props?.fontSize).toBe(17);
+
+		const surface = screen.getByLabelText("Chat");
+		const requestFullscreen = vi.fn(async () => undefined);
+		Object.defineProperty(surface, "requestFullscreen", { configurable: true, value: requestFullscreen });
+		await act(async () => terminalPaneState.props?.onToggleFullscreen?.());
+		expect(requestFullscreen).toHaveBeenCalledOnce();
+	});
+
+	it("supports arrow, Home/End, and desktop previous/next tab shortcuts", () => {
+		const onOpenReviewerTerminal = vi.fn();
+		const onSelectChat = vi.fn();
+		const common = {
+			snapshot: idleSnapshot(),
+			session: chatSession,
+			reviewerTerminal,
+			onOpenReviewerTerminal,
+			onSelectChat,
+		};
+		const view = render(<ChatWorkspace {...common} />);
+		const chatTab = screen.getByRole("tab", { name: chatFixture.sessionId });
+		const reviewerTab = screen.getByRole("tab", { name: "Reviewer" });
+		expect(chatTab).toHaveAttribute("tabindex", "0");
+		expect(reviewerTab).toHaveAttribute("tabindex", "-1");
+
+		chatTab.focus();
+		fireEvent.keyDown(chatTab, { key: "End" });
+		expect(reviewerTab).toHaveFocus();
+		expect(onOpenReviewerTerminal).toHaveBeenCalledWith(reviewerTerminal);
+
+		onOpenReviewerTerminal.mockClear();
+		chatTab.focus();
+		fireEvent.keyDown(chatTab, { key: "ArrowRight" });
+		expect(reviewerTab).toHaveFocus();
+		expect(onOpenReviewerTerminal).toHaveBeenCalledWith(reviewerTerminal);
+
+		onOpenReviewerTerminal.mockClear();
+		expect(nextTabListeners.size).toBe(1);
+		act(() => [...nextTabListeners][0]?.());
+		expect(onOpenReviewerTerminal).toHaveBeenCalledWith(reviewerTerminal);
+
+		view.rerender(<ChatWorkspace {...common} reviewerTarget={reviewerTarget} />);
+		const activeReviewerTab = screen.getByRole("tab", { name: "Reviewer" });
+		expect(screen.getByRole("tab", { name: chatFixture.sessionId })).toHaveAttribute("tabindex", "-1");
+		expect(activeReviewerTab).toHaveAttribute("tabindex", "0");
+
+		activeReviewerTab.focus();
+		fireEvent.keyDown(activeReviewerTab, { key: "Home" });
+		expect(onSelectChat).toHaveBeenCalledOnce();
+		expect(screen.getByRole("tab", { name: chatFixture.sessionId })).toHaveFocus();
+
+		onSelectChat.mockClear();
+		activeReviewerTab.focus();
+		fireEvent.keyDown(activeReviewerTab, { key: "ArrowLeft" });
+		expect(onSelectChat).toHaveBeenCalledOnce();
+
+		onSelectChat.mockClear();
+		expect(previousTabListeners.size).toBe(1);
+		act(() => [...previousTabListeners][0]?.());
+		expect(onSelectChat).toHaveBeenCalledOnce();
+	});
+});
+
+describe("promptSpacerHeight", () => {
+	it("leaves room below a short prompt and collapses once the reply fills the viewport", () => {
+		expect(
+			promptSpacerHeight({
+				viewportHeight: 800,
+				contentHeightWithoutSpacer: 120,
+				anchorOffset: 40,
+				topInset: promptTopInset(800),
+			}),
+		).toBe(560);
+
+		expect(
+			promptSpacerHeight({
+				viewportHeight: 800,
+				contentHeightWithoutSpacer: 1200,
+				anchorOffset: 40,
+				topInset: promptTopInset(800),
+			}),
+		).toBe(0);
+	});
+
+	it("keeps a prior-chat band above the latest prompt instead of pinning flush to the top", () => {
+		expect(promptTopInset(800)).toBe(160);
+		expect(promptTopInset(300)).toBe(80);
+	});
+});
+
+describe("ChatWorkspace shell tabs", () => {
+	const shells = [
+		{
+			handleId: "shell-1",
+			sessionId: chatFixture.sessionId,
+			title: "chat worktree shell",
+			workingDir: "/p",
+			createdAt: "2026-08-04T00:00:00Z",
+		},
+		{
+			handleId: "shell-2",
+			sessionId: chatFixture.sessionId,
+			title: "second shell",
+			workingDir: "/p",
+			createdAt: "2026-08-04T00:10:00Z",
+		},
+	];
+	const shellTarget = (handleId: string) => {
+		const shell = shells.find((candidate) => candidate.handleId === handleId)!;
+		return {
+			kind: "shell" as const,
+			generation: shell.createdAt,
+			handleId,
+			sessionId: chatFixture.sessionId,
+			title: shell.title,
+		};
+	};
+
+	// Shells are tabs inside the chat surface (#4033): opening one must not cost
+	// the conversation — the conversation panel hides instead of unmounting,
+	// exactly like the reviewer pane.
+	it("renders a selected shell as the tab body and hides, not unmounts, the conversation", () => {
+		render(
+			<ChatWorkspace
+				snapshot={idleSnapshot()}
+				session={chatSession}
+				shellTerminals={shells}
+				shellTarget={shellTarget("shell-1")}
+				onSelectChat={vi.fn()}
+			/>,
+		);
+		expect(screen.getByTestId("chat-shell-terminal")).toBeInTheDocument();
+		expect(screen.getByTestId("chat-conversation-panel")).toHaveAttribute("hidden");
+		expect(screen.getByTestId("chat-conversation-panel")).toHaveAttribute("inert");
+
+		expect(screen.getByRole("tab", { name: "chat worktree shell" })).toHaveAttribute(
+			"aria-selected",
+			"true",
+		);
+		expect(screen.getByRole("tab", { name: "second shell" })).toHaveAttribute(
+			"aria-selected",
+			"false",
+		);
+	});
+
+	it("passes the routed shell target straight to the terminal pane", () => {
+		render(
+			<ChatWorkspace
+				snapshot={idleSnapshot()}
+				session={chatSession}
+				shellTerminals={shells}
+				shellTarget={shellTarget("shell-2")}
+			/>,
+		);
+		expect(terminalPaneState.props).toMatchObject({ terminalTarget: shellTarget("shell-2") });
+	});
+
+	it("cycles chat → reviewer → shells → chat on the desktop next-tab shortcut", () => {
+		const onOpenReviewerTerminal = vi.fn();
+		const onSelectShellTerminal = vi.fn();
+		const onSelectChat = vi.fn();
+		const common = {
+			snapshot: idleSnapshot(),
+			session: chatSession,
+			shellTerminals: shells,
+			onSelectShellTerminal,
+			onSelectChat,
+		};
+		const view = render(
+			<ChatWorkspace
+				{...common}
+				reviewerTerminal={{ handleId: "review-1", harness: "codex" }}
+				onOpenReviewerTerminal={onOpenReviewerTerminal}
+			/>,
+		);
+
+		// From chat: the reviewer comes first.
+		act(() => [...nextTabListeners][0]?.());
+		expect(onOpenReviewerTerminal).toHaveBeenCalledOnce();
+
+		// From the reviewer: the first shell.
+		view.rerender(
+			<ChatWorkspace
+				{...common}
+				reviewerTerminal={{ handleId: "review-1", harness: "codex" }}
+				onOpenReviewerTerminal={onOpenReviewerTerminal}
+				reviewerTarget={{
+					kind: "reviewer",
+					handleId: "review-1",
+					harness: "codex",
+					sessionId: chatFixture.sessionId,
+				}}
+			/>,
+		);
+		act(() => [...nextTabListeners][0]?.());
+		expect(onSelectShellTerminal).toHaveBeenCalledWith("shell-1");
+
+		// From the last shell: wraps to chat.
+		view.rerender(<ChatWorkspace {...common} shellTarget={shellTarget("shell-2")} />);
+		act(() => [...nextTabListeners][0]?.());
+		expect(onSelectChat).toHaveBeenCalledOnce();
+	});
+
+	it("cycles from the focused worker tab on Ctrl+Tab", () => {
+		const onSelectShellTerminal = vi.fn();
+		render(
+			<ChatWorkspace
+				snapshot={idleSnapshot()}
+				session={chatSession}
+				shellTerminals={shells}
+				onSelectShellTerminal={onSelectShellTerminal}
+				onSelectChat={vi.fn()}
+			/>,
+		);
+
+		const workerTab = screen.getByRole("tab", { name: "ao-14" });
+		workerTab.focus();
+		fireEvent.keyDown(workerTab, { key: "Tab", ctrlKey: true });
+
+		expect(onSelectShellTerminal).toHaveBeenCalledWith("shell-1");
+	});
+
+	it("cycles shell → reviewer → chat on the desktop previous-tab shortcut", () => {
+		const onOpenReviewerTerminal = vi.fn();
+		const onSelectShellTerminal = vi.fn();
+		const onSelectChat = vi.fn();
+		const common = {
+			snapshot: idleSnapshot(),
+			session: chatSession,
+			reviewerTerminal: { handleId: "review-1", harness: "codex" },
+			onOpenReviewerTerminal,
+			shellTerminals: shells,
+			onSelectShellTerminal,
+			onSelectChat,
+		};
+		const view = render(<ChatWorkspace {...common} shellTarget={shellTarget("shell-1")} />);
+
+		act(() => [...previousTabListeners][0]?.());
+		expect(onOpenReviewerTerminal).toHaveBeenCalledWith({ handleId: "review-1", harness: "codex" });
+
+		view.rerender(
+			<ChatWorkspace
+				{...common}
+				reviewerTarget={{
+					kind: "reviewer",
+					handleId: "review-1",
+					harness: "codex",
+					sessionId: chatFixture.sessionId,
+				}}
+			/>,
+		);
+		act(() => [...previousTabListeners][0]?.());
+		expect(onSelectChat).toHaveBeenCalledOnce();
+	});
+
+	it("enables the close-shell shortcut and closes the active shell tab", () => {
+		const onCloseShellTerminal = vi.fn();
+		const view = render(
+			<ChatWorkspace
+				snapshot={idleSnapshot()}
+				session={chatSession}
+				shellTerminals={shells}
+				shellTarget={shellTarget("shell-2")}
+				onCloseShellTerminal={onCloseShellTerminal}
+			/>,
+		);
+
+		expect(closeShellTerminalShortcutStates.at(-1)).toBe(true);
+		act(() => [...closeShellTerminalListeners][0]?.());
+		expect(onCloseShellTerminal).toHaveBeenCalledWith("shell-2");
+
+		view.rerender(
+			<ChatWorkspace
+				snapshot={idleSnapshot()}
+				session={chatSession}
+				shellTerminals={shells}
+				onCloseShellTerminal={onCloseShellTerminal}
+			/>,
+		);
+		expect(closeShellTerminalShortcutStates.at(-1)).toBe(false);
 	});
 });

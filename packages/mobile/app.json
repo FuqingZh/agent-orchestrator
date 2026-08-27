@@ -2,17 +2,12 @@
 	"expo": {
 		"name": "AO",
 		"slug": "ao-mobile",
-		"version": "1.1.0",
+		"version": "1.2.1",
 		"orientation": "portrait",
 		"icon": "./assets/icon.png",
 		"userInterfaceStyle": "automatic",
 		"backgroundColor": "#0a0b0d",
 		"scheme": "aomobile",
-		"splash": {
-			"image": "./assets/splash-icon.png",
-			"resizeMode": "contain",
-			"backgroundColor": "#0a0b0d"
-		},
 		"ios": {
 			"icon": "./assets/AO.icon",
 			"supportsTablet": true,
@@ -22,6 +17,7 @@
 			},
 			"infoPlist": {
 				"NSLocalNetworkUsageDescription": "AO connects to Agent Orchestrator running on your computer over your local network.",
+				"NSPhotoLibraryUsageDescription": "AO uses camera-related system features to help pair with your desktop.",
 				"NSAppTransportSecurity": {
 					"NSAllowsLocalNetworking": true
 				},
@@ -81,7 +77,17 @@
 					"color": "#4d8dff"
 				}
 			],
-			"expo-secure-store"
+			"expo-secure-store",
+			"expo-status-bar",
+			"expo-font",
+			[
+				"expo-splash-screen",
+				{
+					"image": "./assets/splash-icon.png",
+					"resizeMode": "contain",
+					"backgroundColor": "#0a0b0d"
+				}
+			]
 		],
 		"extra": {
 			"router": {},
