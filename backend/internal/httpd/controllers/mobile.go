@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
@@ -97,6 +98,7 @@ type LANController interface {
 // BridgeService is the production mobileBridge. It persists state and drives
 // the LAN listener. Password plaintext exists only transiently in the response.
 type BridgeService struct {
+	mu          sync.Mutex
 	LAN         LANController
 	ConfigPath  string
 	DefaultPort int
@@ -134,6 +136,12 @@ func (b *BridgeService) currentTailscaleHost() string {
 // Status reports the current bridge state, host, and port. The plaintext
 // password is included only while the bridge is enabled (loopback route only).
 func (b *BridgeService) Status() MobileStatusResponse {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.statusLocked()
+}
+
+func (b *BridgeService) statusLocked() MobileStatusResponse {
 	st, _ := mobilebridge.Load(b.ConfigPath)
 	enabled := st.Enabled && b.LAN.Running()
 	res := MobileStatusResponse{
@@ -224,6 +232,8 @@ func (b *BridgeService) securePairingStatus(on, bridgeUp bool) SecurePairingStat
 // choice. Turning it on applies the proxy immediately when the bridge is
 // already running; turning it off always tears the proxy down.
 func (b *BridgeService) SetSecurePairing(on bool) (MobileStatusResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	st, _ := mobilebridge.Load(b.ConfigPath)
 	st.SecurePairing = on
 	if err := mobilebridge.Save(b.ConfigPath, st); err != nil {
@@ -240,10 +250,12 @@ func (b *BridgeService) SetSecurePairing(on bool) (MobileStatusResponse, error) 
 		// be told — the same contract the enable path uses for applyServe.
 		b.serveErr = b.clearServe()
 	}
-	return b.Status(), nil
+	return b.statusLocked(), nil
 }
 
 func (b *BridgeService) enableWithPassword(pw string) (MobileStatusResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	// Snapshot state so we can roll back the in-memory side effects (armed hash,
 	// running listener) if we fail before durable state is written. Otherwise a
 	// failed enable would leave a LAN listener open on 0.0.0.0 with the new
@@ -285,7 +297,7 @@ func (b *BridgeService) enableWithPassword(pw string) (MobileStatusResponse, err
 	if st, _ := mobilebridge.Load(b.ConfigPath); st.SecurePairing {
 		b.serveErr = b.applyServe(port)
 	}
-	return b.Status(), nil
+	return b.statusLocked(), nil
 }
 
 // RestoreOnBoot re-arms the LAN listener from persisted state across a daemon
@@ -299,6 +311,8 @@ func (b *BridgeService) enableWithPassword(pw string) (MobileStatusResponse, err
 // serveErr, never returned — the caller (restoreMobileOnBoot) treats this as
 // best-effort and must never block daemon boot on it.
 func (b *BridgeService) RestoreOnBoot(state mobilebridge.State) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.LAN.SetPasswordHash(mobilebridge.HashPassword(state.Password))
 	port, err := b.LAN.Start(state.LastPort)
 	if err != nil {
@@ -333,6 +347,8 @@ func (b *BridgeService) Regenerate() (MobileStatusResponse, error) {
 
 // Disable stops the LAN listener and persists the disabled state.
 func (b *BridgeService) Disable() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := b.LAN.Stop(ctx); err != nil {
@@ -344,11 +360,16 @@ func (b *BridgeService) Disable() error {
 	// unconditionally would destroy a serve route the user configured for
 	// themselves, or one owned by another AO instance, for someone who never
 	// enabled secure pairing at all.
+	var clearErr error
 	if st.SecurePairing {
-		_ = b.clearServe()
+		clearErr = b.clearServe()
+		b.serveErr = clearErr
 	}
 	st.Enabled = false
-	return mobilebridge.Save(b.ConfigPath, st)
+	if err := mobilebridge.Save(b.ConfigPath, st); err != nil {
+		return err
+	}
+	return clearErr
 }
 
 // ShutdownServe removes the tailnet proxy this bridge installed, for use on
@@ -359,6 +380,8 @@ func (b *BridgeService) Disable() error {
 // place. The persisted SecurePairing preference is deliberately left set, so
 // RestoreOnBoot re-applies the proxy against the next bound port.
 func (b *BridgeService) ShutdownServe() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	st, _ := mobilebridge.Load(b.ConfigPath)
 	if !st.Enabled || !st.SecurePairing {
 		return

@@ -5,8 +5,10 @@ import {
 	type BrowserTabsState,
 	clampBoundsToWindow,
 	createBrowserViewHost,
+	dataURLWithinByteLimit,
 	isAllowedBrowserURL,
 	normalizeBrowserURL,
+	readResponseBodyWithinLimit,
 	scaleBoundsForZoom,
 } from "./browser-view-host";
 import { MAX_BROWSER_TABS } from "../shared/browser-tabs";
@@ -392,6 +394,36 @@ function setupTabHost() {
 		eventHandlers.get(channel)!({ sender: { id: 1, getZoomFactor: () => 1 } }, ...args);
 	return { activeTargets, constructorOptions, emit, failNavigationTo, host, invoke, runtime, sent, views };
 }
+
+describe("favicon byte limits", () => {
+	it("rejects oversized data URLs before image decoding", () => {
+		const payload = Buffer.from([1, 2, 3, 4]).toString("base64");
+		expect(dataURLWithinByteLimit(`data:image/png;base64,${payload}`, 4)).toBe(true);
+		expect(dataURLWithinByteLimit(`data:image/png;base64,${payload}`, 3)).toBe(false);
+		expect(dataURLWithinByteLimit("data:image/svg+xml,%3Csvg%3E%3C/svg%3E", 64)).toBe(true);
+	});
+
+	it("cancels a streamed response as soon as it crosses the limit", async () => {
+		const cancel = vi.fn();
+		const response = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new Uint8Array([1, 2, 3]));
+					controller.enqueue(new Uint8Array([4, 5, 6]));
+				},
+				cancel,
+			}),
+		);
+
+		await expect(readResponseBodyWithinLimit(response, 4)).resolves.toBeUndefined();
+		expect(cancel).toHaveBeenCalledOnce();
+	});
+
+	it("returns a buffered favicon only when the whole stream stays bounded", async () => {
+		const response = new Response(new Uint8Array([1, 2, 3, 4]));
+		await expect(readResponseBodyWithinLimit(response, 4)).resolves.toEqual(Buffer.from([1, 2, 3, 4]));
+	});
+});
 
 describe("browser:closeTab automation-runtime fallback", () => {
 	// Regression: observed in a real long-running session as

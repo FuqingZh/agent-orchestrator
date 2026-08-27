@@ -332,18 +332,31 @@ export async function handleCloudDeepLink(
     throw new Error("WorkOS callback state did not match.");
   }
 
+  const generation = authGeneration(dataDir);
+  const pendingPkce = store.pkce;
+
   const result = await workos.userManagement.authenticateWithCode({
     clientId: CLIENT_ID,
     code,
-    codeVerifier: store.pkce.codeVerifier,
+    codeVerifier: pendingPkce.codeVerifier,
   });
   const session = toStoredSession(
     result.accessToken,
     result.refreshToken,
     result.user,
   );
-  await writeAuthStore(dataDir, { session, pkce: null });
-  return publicAccount(session);
+  return withAuthMutation(dataDir, async () => {
+    if (authGeneration(dataDir) !== generation) return null;
+    const currentStore = await readAuthStore(dataDir);
+    if (
+      currentStore.pkce?.state !== pendingPkce.state ||
+      currentStore.pkce.codeVerifier !== pendingPkce.codeVerifier
+    ) {
+      return null;
+    }
+    await writeAuthStore(dataDir, { session, pkce: null });
+    return publicAccount(session);
+  });
 }
 
 export async function signOutCloud(dataDir: string): Promise<void> {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/mobilebridge"
 )
@@ -53,6 +54,19 @@ func (f *fakeLAN) Running() bool            { return f.running }
 func (f *fakeLAN) BoundPort() int           { return 3011 }
 func (f *fakeLAN) SetPasswordHash(h string) { f.hash = h }
 func (f *fakeLAN) PasswordHash() string     { return f.hash }
+
+type blockingStartLAN struct {
+	fakeLAN
+	startEntered chan struct{}
+	releaseStart chan struct{}
+}
+
+func (f *blockingStartLAN) Start(port int) (int, error) {
+	close(f.startEntered)
+	<-f.releaseStart
+	f.running = true
+	return port, nil
+}
 
 // When Save fails during a fresh enable, the listener that Start already opened
 // must be torn back down and the armed hash rolled back — otherwise a LAN
@@ -180,6 +194,52 @@ func TestSecurePairingAppliesActualBoundPort(t *testing.T) {
 	}
 	if len(applied) == 0 || applied[len(applied)-1] != 54014 {
 		t.Errorf("applied = %v, want the bound port 54014", applied)
+	}
+}
+
+func TestEnableSerializesConcurrentSecurePairingUpdate(t *testing.T) {
+	lan := &blockingStartLAN{startEntered: make(chan struct{}), releaseStart: make(chan struct{})}
+	b := &BridgeService{
+		LAN:         lan,
+		ConfigPath:  filepath.Join(t.TempDir(), "mobile", "config.json"),
+		DefaultPort: 3011,
+		ApplyServe:  func(int) error { return nil },
+		ClearServe:  func() error { return nil },
+		QueryTS:     func() mobilebridge.TailscaleInfo { return tsUp },
+		ServeTarget: func() int { return 3011 },
+	}
+	enableDone := make(chan error, 1)
+	go func() {
+		_, err := b.Enable()
+		enableDone <- err
+	}()
+	<-lan.startEntered
+
+	pairingDone := make(chan error, 1)
+	go func() {
+		_, err := b.SetSecurePairing(true)
+		pairingDone <- err
+	}()
+	select {
+	case err := <-pairingDone:
+		close(lan.releaseStart)
+		<-enableDone
+		t.Fatalf("secure-pairing mutation was not serialized with enable: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(lan.releaseStart)
+	if err := <-enableDone; err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	if err := <-pairingDone; err != nil {
+		t.Fatalf("set secure pairing: %v", err)
+	}
+	st, err := mobilebridge.Load(b.ConfigPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if !st.SecurePairing {
+		t.Fatal("concurrent secure-pairing update was overwritten by enable")
 	}
 }
 
@@ -359,6 +419,27 @@ func TestDisableClearsServeWhenSecurePairingEnabled(t *testing.T) {
 	}
 	if cleared != 1 {
 		t.Errorf("clearServe called %d times, want 1", cleared)
+	}
+}
+
+func TestDisableReturnsSecurePairingClearFailure(t *testing.T) {
+	b := newSecureBridge(t, tsUp, func() int { return 3011 })
+	if _, err := b.Enable(); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	if _, err := b.SetSecurePairing(true); err != nil {
+		t.Fatalf("set secure: %v", err)
+	}
+	b.ClearServe = func() error { return errors.New("tailscale serve clear: exit 1") }
+	if err := b.Disable(); err == nil {
+		t.Fatal("disable reported success after the tailnet proxy failed to stop")
+	}
+	st, err := mobilebridge.Load(b.ConfigPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if st.Enabled {
+		t.Fatal("bridge remained persisted enabled after listener shutdown")
 	}
 }
 

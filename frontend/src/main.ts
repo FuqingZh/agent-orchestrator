@@ -91,7 +91,7 @@ import {
 } from "./main/cloud-auth";
 import { DEFAULT_POSTHOG_HOST, DEFAULT_POSTHOG_PROJECT_KEY } from "./shared/posthog-config";
 import { DEFAULT_SENTRY_DSN } from "./shared/sentry-config";
-import { buildTelemetryBootstrap } from "./shared/telemetry";
+import { buildTelemetryBootstrap, rendererTelemetryEnabled } from "./shared/telemetry";
 import { createBrowserViewHost, type BrowserViewHost } from "./main/browser-view-host";
 import { createWindowComposition, type WindowComposition } from "./main/window-composition";
 import { AgentBrowserRuntime } from "./main/agent-browser-runtime";
@@ -162,9 +162,12 @@ app.setPath(
 
 // Init main-process Sentry as early as possible so startup crashes are caught,
 // and after userData is pinned so its cache resolves under ~/.ao/electron. The
-// renderer SDK forwards over IPC to this main process, so this is required for
-// any desktop event to upload. No-op unless AO_SENTRY_DSN is set.
-void initMainSentry(app.getVersion());
+// renderer SDK forwards over IPC to this main process, so both processes must
+// honor the same telemetry switch. In particular, an explicit opt-out and the
+// unpackaged default must not leave main-process crash uploads enabled.
+if (rendererTelemetryEnabled(process.env, app.isPackaged)) {
+	void initMainSentry(app.getVersion());
+}
 
 let mainWindow: BaseWindow | null = null;
 let trayController: TrayController | null = null;

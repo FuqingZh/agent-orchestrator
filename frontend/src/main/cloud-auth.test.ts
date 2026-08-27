@@ -10,6 +10,16 @@ const EXPIRED_ACCESS_TOKEN = `header.${Buffer.from(
   JSON.stringify({ exp: 1, sid: "session_123" }),
 ).toString("base64url")}.signature`;
 
+type WorkOSAuthResult = {
+  accessToken: string;
+  refreshToken: string;
+  user: {
+    id: string;
+    email: string;
+    name: string;
+  };
+};
+
 const mocks = vi.hoisted(() => ({
   authenticateWithCode: vi.fn(),
   authenticateWithRefreshToken: vi.fn(),
@@ -127,6 +137,63 @@ describe("native WorkOS authentication", () => {
         dataDir,
       ),
     ).rejects.toThrow("state did not match");
+  });
+
+  it("does not commit a delayed callback after explicit sign-out", async () => {
+    let resolveExchange: ((value: WorkOSAuthResult) => void) | undefined;
+    mocks.authenticateWithCode.mockReturnValueOnce(
+      new Promise<WorkOSAuthResult>((resolve) => {
+        resolveExchange = resolve;
+      }),
+    );
+    await beginCloudSignIn(dataDir);
+    const callback = handleCloudDeepLink(
+      "ao-app://callback?code=code_123&state=state_123",
+      dataDir,
+    );
+    await vi.waitFor(() => expect(mocks.authenticateWithCode).toHaveBeenCalledOnce());
+
+    await signOutCloud(dataDir);
+    resolveExchange?.({
+      accessToken: ACCESS_TOKEN,
+      refreshToken: "refresh_123",
+      user: { id: "user_123", email: "person@example.com", name: "Person Example" },
+    });
+
+    await expect(callback).resolves.toBeNull();
+    await expect(getCloudSession(dataDir)).resolves.toBeNull();
+  });
+
+  it("does not let an older callback erase a newer PKCE attempt", async () => {
+    let resolveExchange: ((value: WorkOSAuthResult) => void) | undefined;
+    mocks.authenticateWithCode.mockReturnValueOnce(
+      new Promise<WorkOSAuthResult>((resolve) => {
+        resolveExchange = resolve;
+      }),
+    );
+    await beginCloudSignIn(dataDir);
+    const oldCallback = handleCloudDeepLink(
+      "ao-app://callback?code=old_code&state=state_123",
+      dataDir,
+    );
+    await vi.waitFor(() => expect(mocks.authenticateWithCode).toHaveBeenCalledOnce());
+
+    mocks.getAuthorizationUrlWithPKCE.mockResolvedValueOnce({
+      url: "https://workos.example/authorize-new",
+      state: "state_456",
+      codeVerifier: "verifier_456",
+    });
+    await beginCloudSignIn(dataDir);
+    resolveExchange?.({
+      accessToken: ACCESS_TOKEN,
+      refreshToken: "refresh_old",
+      user: { id: "user_old", email: "old@example.com", name: "Old User" },
+    });
+
+    await expect(oldCallback).resolves.toBeNull();
+    await expect(
+      handleCloudDeepLink("ao-app://callback?code=new_code&state=state_456", dataDir),
+    ).resolves.toMatchObject({ user: { email: "person@example.com" } });
   });
 
   it("keeps the auth store in memory when OS encryption is unavailable", async () => {

@@ -1893,6 +1893,7 @@ async function fetchFavicon(entry: BrowserEntry, url: string): Promise<string | 
 		// file — decode it directly instead of rejecting it as an unsupported
 		// scheme, still normalized/capped through the same resize path.
 		if (url.startsWith("data:")) {
+			if (!dataURLWithinByteLimit(url, MAX_FAVICON_BYTES)) return undefined;
 			const image = nativeImage.createFromDataURL(url);
 			if (image.isEmpty()) return undefined;
 			return image.resize({ width: FAVICON_SIZE, height: FAVICON_SIZE, quality: "good" }).toDataURL();
@@ -1902,14 +1903,66 @@ async function fetchFavicon(entry: BrowserEntry, url: string): Promise<string | 
 		const tabSession = (entry.view.webContents as unknown as WebContents).session;
 		const response = await tabSession.fetch(url);
 		if (!response.ok) return undefined;
-		const buffer = Buffer.from(await response.arrayBuffer());
-		if (buffer.byteLength === 0 || buffer.byteLength > MAX_FAVICON_BYTES) return undefined;
+		const buffer = await readResponseBodyWithinLimit(response, MAX_FAVICON_BYTES);
+		if (!buffer || buffer.byteLength === 0) return undefined;
 		const image = nativeImage.createFromBuffer(buffer);
 		if (image.isEmpty()) return undefined;
 		return image.resize({ width: FAVICON_SIZE, height: FAVICON_SIZE, quality: "good" }).toDataURL();
 	} catch {
 		return undefined;
 	}
+}
+
+export function dataURLWithinByteLimit(url: string, maxBytes: number): boolean {
+	const comma = url.indexOf(",");
+	if (!url.startsWith("data:") || comma < 0) return false;
+	const metadata = url.slice(5, comma).toLowerCase();
+	const payload = url.slice(comma + 1);
+	if (!metadata.split(";").includes("base64")) {
+		// Percent escapes only shrink when decoded, so the encoded UTF-8 size is
+		// a conservative upper bound that avoids materializing the payload.
+		return Buffer.byteLength(payload, "utf8") <= maxBytes;
+	}
+
+	let encodedLength = 0;
+	let padding = 0;
+	let sawPadding = false;
+	for (const char of payload) {
+		if (/\s/.test(char)) continue;
+		if (char === "=") {
+			sawPadding = true;
+			padding++;
+			if (padding > 2) return false;
+		} else {
+			if (sawPadding || !/[A-Za-z0-9+/]/.test(char)) return false;
+		}
+		encodedLength++;
+	}
+	if (encodedLength === 0 || encodedLength % 4 !== 0) return false;
+	return (encodedLength / 4) * 3 - padding <= maxBytes;
+}
+
+export async function readResponseBodyWithinLimit(response: Response, maxBytes: number): Promise<Buffer | undefined> {
+	const reader = response.body?.getReader();
+	if (!reader) return undefined;
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			total += value.byteLength;
+			if (total > maxBytes) {
+				await reader.cancel().catch(() => undefined);
+				return undefined;
+			}
+			chunks.push(value);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	return Buffer.concat(chunks, total);
 }
 
 function cancelAnnotation(
