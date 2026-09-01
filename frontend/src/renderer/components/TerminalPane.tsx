@@ -35,6 +35,8 @@ import { cn } from "../lib/utils";
 import { useWorkspaceQuery, workspaceQueryKey } from "../hooks/useWorkspaceQuery";
 import { useRestoreSession } from "../hooks/useRestoreSession";
 import { useShellTerminals } from "../hooks/useShellTerminals";
+import { useCloudCp } from "../hooks/useCloudCp";
+import { createCloudTerminalMux } from "../lib/cloud-terminal-mux";
 import { XtermTerminal } from "./XtermTerminal";
 import { RestoreUnavailableDialog } from "./RestoreUnavailableDialog";
 
@@ -44,8 +46,15 @@ type TerminalPaneProps = {
 	daemonReady: boolean;
 	terminalTarget?: TerminalTarget;
 	fontSize: number;
+	/** Resize this terminal without changing application zoom. */
+	onChangeFontSize?: (delta: number) => void;
+	isFullscreen?: boolean;
+	/** Enter or exit fullscreen for the terminal pane that owns this xterm. */
+	onToggleFullscreen?: () => void;
 	/** Refuse agent PTY input while a controller transition owns the source. */
 	inputDisabled?: boolean;
+	/** Focus the terminal when an in-flight controller asks for human input. */
+	focusRequested?: boolean;
 	/** Provider-owned shared transport lease factory. */
 	createMux?: () => TerminalMux;
 };
@@ -104,7 +113,11 @@ function terminalPropsMatch(left: TerminalPaneProps, right: TerminalPaneProps): 
 		left.theme === right.theme &&
 		left.daemonReady === right.daemonReady &&
 		left.fontSize === right.fontSize &&
+		left.onChangeFontSize === right.onChangeFontSize &&
+		left.isFullscreen === right.isFullscreen &&
+		left.onToggleFullscreen === right.onToggleFullscreen &&
 		left.inputDisabled === right.inputDisabled &&
+		left.focusRequested === right.focusRequested &&
 		left.createMux === right.createMux &&
 		terminalTargetMatches(left.terminalTarget, right.terminalTarget)
 	);
@@ -305,6 +318,44 @@ export function TerminalCacheProvider({
 		);
 	}
 	const muxPool = muxPoolRef.current;
+	// Cloud sessions do not share the pooled local-daemon socket: each runs in its
+	// own control-plane sandbox reached over its own ticketed WebSocket. Resolve a
+	// stable, per-session cloud mux factory so terminal props stay referentially
+	// equal across renders; local sessions keep the pooled daemon mux untouched.
+	const { client: cloudClient, baseUrl: cloudBaseUrl } = useCloudCp();
+	// A cloud pane must never fall back to the local daemon mux, even during the
+	// startup window before settings resolve the control-plane URL: the local
+	// daemon does not know a cloud session's handle and would report it as exited.
+	// Read the control-plane client/URL through a ref so the factory (cached once
+	// per session for referential stability) always uses the current values at
+	// connect time rather than whatever was resolved on first render.
+	const cloudCpRef = useRef({ client: cloudClient, baseUrl: cloudBaseUrl });
+	cloudCpRef.current = { client: cloudClient, baseUrl: cloudBaseUrl };
+	const cloudMuxFactoriesRef = useRef(new Map<string, () => TerminalMux>());
+	const resolveCreateMux = useCallback(
+		(paneSession?: WorkspaceSession): (() => TerminalMux) => {
+			const cloud = paneSession?.cloud;
+			if (!cloud) return muxPool.acquire;
+			const cached = cloudMuxFactoriesRef.current.get(paneSession.id);
+			if (cached) return cached;
+			const sessionId = paneSession.id;
+			const orgId = cloud.orgId;
+			const factory = () =>
+				createCloudTerminalMux({
+					wsBaseUrl: `${cloudCpRef.current.baseUrl.replace(/^http/i, "ws").replace(/\/+$/, "")}/api/cloud/v1`,
+					kind: "agent",
+					mintTicket: async () => {
+						const response = await cloudCpRef.current.client.createTerminalTicket(orgId, sessionId, {
+							kind: "agent",
+						});
+						return response.ticket;
+					},
+				});
+			cloudMuxFactoriesRef.current.set(sessionId, factory);
+			return factory;
+		},
+		[muxPool],
+	);
 	const [, setRevision] = useState(0);
 	const rerender = useCallback(() => setRevision((current) => current + 1), []);
 
@@ -329,7 +380,7 @@ export function TerminalCacheProvider({
 		(descriptor: TerminalCacheDescriptor, props: TerminalPaneProps, slot: HTMLDivElement) => {
 			const parking = parkingRef.current;
 			if (!parking) return;
-			const cachedProps = { ...props, createMux: muxPool.acquire };
+			const cachedProps = { ...props, createMux: resolveCreateMux(props.session) };
 
 			const previous = activeRef.current;
 			if (previous && previous.key !== descriptor.cacheKey) {
@@ -405,7 +456,7 @@ export function TerminalCacheProvider({
 	const update = useCallback(
 		(cacheKey: string, props: TerminalPaneProps) => {
 			const entry = entriesRef.current.get(cacheKey);
-			const cachedProps = { ...props, createMux: muxPool.acquire };
+			const cachedProps = { ...props, createMux: resolveCreateMux(props.session) };
 			if (!entry || terminalPropsMatch(entry.props, cachedProps)) return;
 			entry.props = cachedProps;
 			rerender();
@@ -638,7 +689,11 @@ export function TerminalPane({
 	daemonReady,
 	terminalTarget: requestedTerminalTarget,
 	fontSize,
+	onChangeFontSize,
+	isFullscreen,
+	onToggleFullscreen,
 	inputDisabled,
+	focusRequested,
 }: TerminalPaneProps) {
 	const terminalTarget =
 		requestedTerminalTarget &&
@@ -702,7 +757,18 @@ export function TerminalPane({
 		);
 	}
 
-	const props = { session, theme, daemonReady, terminalTarget, fontSize, inputDisabled };
+	const props = {
+		session,
+		theme,
+		daemonReady,
+		terminalTarget,
+		fontSize,
+		onChangeFontSize,
+		isFullscreen,
+		onToggleFullscreen,
+		inputDisabled,
+		focusRequested,
+	};
 	const descriptor = cacheDescriptor(session, terminalTarget);
 	if (cache && descriptor) {
 		return <CachedTerminalSlot descriptor={descriptor} props={props} />;
@@ -715,7 +781,11 @@ export function TerminalPane({
 			theme={theme}
 			daemonReady={daemonReady}
 			fontSize={fontSize}
+			isFullscreen={isFullscreen}
 			inputDisabled={inputDisabled}
+			onChangeFontSize={onChangeFontSize}
+			onToggleFullscreen={onToggleFullscreen}
+			focusRequested={focusRequested}
 			terminalTarget={terminalTarget}
 		/>
 	);
@@ -836,17 +906,30 @@ function reviewerPreviewLines(session: WorkspaceSession | undefined): string[] {
 // Agents whose full-screen TUI keeps its own transcript and scrolls it only by
 // keyboard, ignoring SGR wheel reports. The terminal routes the wheel to
 // PageUp/PageDown for these (see XtermTerminal's paneScrollsByKeyboard).
-// kilocode is a fork of opencode and shares its TUI surface; grok and Muse Code
-// also use full-screen keyboard-scroll TUIs, so they scroll the same way.
-const KEYBOARD_SCROLL_PROVIDERS = new Set(["opencode", "kilocode", "grok", "muse"]);
+// kilocode is a fork of opencode and shares its TUI surface; grok also uses a
+// full-screen keyboard-scroll TUI, so both scroll the same way. Muse Code uses
+// the normal terminal buffer instead and must keep the SGR -> tmux scroll path.
+const KEYBOARD_SCROLL_PROVIDERS = new Set(["opencode", "kilocode", "grok"]);
 
 // Whether the given provider's TUI is one of the keyboard-scroll agents above.
 export function providerScrollsByKeyboard(provider?: string): boolean {
 	return provider ? KEYBOARD_SCROLL_PROVIDERS.has(provider) : false;
 }
 
-function bannerText(state: TerminalSessionState, t: TFunction, error?: string): string | undefined {
-	if (state === "reattaching") return t("terminal.reattaching");
+function bannerText(
+	state: TerminalSessionState,
+	t: TFunction,
+	hasAttached: boolean,
+	isCloud: boolean,
+	error?: string,
+): string | undefined {
+	// Cloud only: before the first successful open (the sandbox worker is still
+	// coming up), show a calm "Connecting…" rather than the alarming
+	// "disconnected — reattaching". A local terminal keeps its original wording
+	// verbatim, so local behavior is unchanged.
+	if (state === "reattaching") {
+		return isCloud && !hasAttached ? t("terminal.connecting") : t("terminal.reattaching");
+	}
 	if (state === "error") return t("terminal.error", { error: error ?? t("terminal.connectionFailed") });
 	return undefined;
 }
@@ -857,7 +940,11 @@ function AttachedTerminal({
 	daemonReady,
 	terminalTarget,
 	fontSize,
+	onChangeFontSize,
+	isFullscreen,
+	onToggleFullscreen,
 	inputDisabled,
+	focusRequested,
 	createMux,
 	isVisible = true,
 	onFatal,
@@ -885,7 +972,7 @@ function AttachedTerminal({
 	// A shell pane has no session, so it hands the hook its handle directly
 	// instead of reading one off `attachSession`.
 	const shellTerminalHandleId = terminalTarget?.kind === "shell" ? terminalTarget.handleId : undefined;
-	const { attach, state, error, replaySettled, syncVisibleSize } = useTerminalSession(attachSession, {
+	const { attach, state, error, replaySettled, hasAttached, syncVisibleSize } = useTerminalSession(attachSession, {
 		coverInitialReplay: terminalTarget?.kind !== "reviewer",
 		createMux,
 		daemonReady,
@@ -986,7 +1073,7 @@ function AttachedTerminal({
 		);
 	}
 
-	const banner = bannerText(state, t, error);
+	const banner = bannerText(state, t, hasAttached, Boolean(attachSession?.cloud), error);
 	const showEmptyState = !handleId;
 	// Cover xterm while the attachment buffers the initial replay, so the pane
 	// appears already drawn at the tail instead of visibly scrolling down to it.
@@ -1031,12 +1118,17 @@ function AttachedTerminal({
 				<XtermTerminal
 					ariaLabel={terminalTarget?.kind === "shell" ? t("terminal.shellAria") : t("terminal.sessionAria")}
 					fontSize={fontSize}
+					focusRequested={focusRequested}
+					isFullscreen={isFullscreen}
 					isVisible={isVisible}
+					onChangeFontSize={onChangeFontSize}
 					onError={handleInitError}
 					onLinkOpen={handleLinkOpen}
 					onReady={handleReady}
+					onToggleFullscreen={onToggleFullscreen}
 					onVisibleSize={syncVisibleSize}
 					paneScrollsByKeyboard={providerScrollsByKeyboard(provider)}
+					supportsCursorColorScheme={provider === "cursor"}
 					theme={theme}
 				/>
 				{showEmptyState && (
@@ -1068,29 +1160,16 @@ function AttachedTerminal({
 	);
 }
 
-// Blank terminal-coloured cover held over xterm while the initial replay is
-// buffered. A fast open (the common case) shows nothing at all — the label only
-// appears if the wait is long enough to read as a stall rather than a repaint,
-// so normal session switching never flashes a loader.
-const REPLAY_COVER_LABEL_MS = 120;
-
 function ReplayCover() {
-	const { t } = useTranslation();
-	const [showLabel, setShowLabel] = useState(false);
-	useEffect(() => {
-		const timer = window.setTimeout(() => setShowLabel(true), REPLAY_COVER_LABEL_MS);
-		return () => window.clearTimeout(timer);
-	}, []);
 	return (
-		// pointer-events-none: the cover is purely visual and xterm underneath is
-		// live the whole time, so clicks, selection and wheel must pass through
-		// rather than being swallowed for the length of the gate.
+		// Keep this cover silent: its only job is to hide the initial replay's
+		// intermediate paints. xterm remains live underneath, and pointer events
+		// pass through so selection and wheel input never wait on attachment.
 		<div
-			className="terminal-surface pointer-events-none absolute inset-0 grid place-items-center"
+			aria-hidden="true"
+			className="bg-terminal-opaque pointer-events-none absolute inset-0"
 			data-testid="terminal-replay-cover"
-		>
-			{showLabel && <div className="font-mono text-caption text-terminal-dim">{t("terminal.loadingOutput")}</div>}
-		</div>
+		/>
 	);
 }
 

@@ -1,5 +1,8 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import nodePath from "node:path";
 
 type UpdateSettings = {
   enabled: boolean;
@@ -25,6 +28,7 @@ type AutoUpdaterMock = {
   checkForUpdates: ReturnType<typeof vi.fn>;
   downloadUpdate: ReturnType<typeof vi.fn>;
   quitAndInstall: ReturnType<typeof vi.fn>;
+  setFeedURL: ReturnType<typeof vi.fn>;
   channel: string;
   allowPrerelease: boolean;
   allowDowngrade: boolean;
@@ -38,6 +42,7 @@ function createAutoUpdaterMock(): AutoUpdaterMock {
     checkForUpdates: vi.fn(() => Promise.resolve()),
     downloadUpdate: vi.fn(() => Promise.resolve()),
     quitAndInstall: vi.fn(),
+    setFeedURL: vi.fn(),
     channel: "",
     allowPrerelease: false,
     allowDowngrade: false,
@@ -199,7 +204,7 @@ describe("startAutoUpdates", () => {
     expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
   });
 
-  it("schedules the next automatic check only after the fixed 1-2 hour cadence", async () => {
+  it("keeps stable automatic checks on the hourly cadence", async () => {
     vi.useFakeTimers();
     const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
     const { module, autoUpdater } = await importAutoUpdater();
@@ -214,6 +219,191 @@ describe("startAutoUpdates", () => {
 
     await vi.advanceTimersByTimeAsync(1);
     expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+  });
+
+  it("rechecks the nightly channel within 15 minutes", async () => {
+    vi.useFakeTimers();
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    const { module, autoUpdater } = await importAutoUpdater({
+      enabled: true,
+      channel: "nightly",
+      nightlyAck: true,
+      feature: null,
+    });
+
+    await module.startAutoUpdates(stateDir);
+    const { delay } = latestInterval(setIntervalSpy);
+
+    expect(delay).toBe(15 * 60 * 1000);
+    await vi.advanceTimersByTimeAsync(delay - 1);
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+  });
+
+  it("manual nightly checks resolve the newest completed release without the Atom feed", async () => {
+    const platformManifest =
+      process.platform === "darwin"
+        ? "nightly-mac.yml"
+        : process.platform === "linux"
+          ? "nightly-linux.yml"
+          : "nightly.yml";
+    const resourcesPath = mkdtempSync(
+      nodePath.join(os.tmpdir(), "ao-nightly-feed-"),
+    );
+    writeFileSync(
+      nodePath.join(resourcesPath, "app-update.yml"),
+      "provider: github\nowner: Untrivial-ai\nrepo: agent-orchestrator\n",
+    );
+    const originalResourcesPath = Object.getOwnPropertyDescriptor(
+      process,
+      "resourcesPath",
+    );
+    Object.defineProperty(process, "resourcesPath", {
+      configurable: true,
+      value: resourcesPath,
+    });
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify([
+          {
+            tag_name: "v1.0.1-nightly.202608231518",
+            draft: false,
+            prerelease: true,
+            assets: [{ name: "Agent.Orchestrator.dmg" }],
+          },
+          {
+            tag_name: "v1.0.1-nightly.202608231517",
+            draft: false,
+            prerelease: true,
+            assets: [{ name: platformManifest }],
+          },
+          {
+            tag_name: "v1.0.1-nightly.202608231350",
+            draft: false,
+            prerelease: true,
+            assets: [{ name: platformManifest }],
+          },
+        ]),
+        { status: 200 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      const { module, autoUpdater } = await importAutoUpdater({
+        enabled: true,
+        channel: "nightly",
+        nightlyAck: true,
+        feature: null,
+      });
+
+      await module.checkForUpdatesNow(stateDir);
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        "https://api.github.com/repos/Untrivial-ai/agent-orchestrator/releases?per_page=100",
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+      expect(autoUpdater.setFeedURL).toHaveBeenNthCalledWith(1, {
+        provider: "generic",
+        url: "https://github.com/Untrivial-ai/agent-orchestrator/releases/download/v1.0.1-nightly.202608231517",
+        channel: "nightly",
+        useMultipleRangeRequest: false,
+      });
+      expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+      expect(autoUpdater.setFeedURL).toHaveBeenNthCalledWith(2, {
+        provider: "github",
+        owner: "Untrivial-ai",
+        repo: "agent-orchestrator",
+      });
+    } finally {
+      if (originalResourcesPath) {
+        Object.defineProperty(process, "resourcesPath", originalResourcesPath);
+      } else {
+        Reflect.deleteProperty(process, "resourcesPath");
+      }
+      rmSync(resourcesPath, { recursive: true, force: true });
+    }
+  });
+
+  it("automatic nightly checks resolve the newest completed release without the Atom feed", async () => {
+    const platformManifest =
+      process.platform === "darwin"
+        ? "nightly-mac.yml"
+        : process.platform === "linux"
+          ? "nightly-linux.yml"
+          : "nightly.yml";
+    const resourcesPath = mkdtempSync(
+      nodePath.join(os.tmpdir(), "ao-nightly-feed-"),
+    );
+    writeFileSync(
+      nodePath.join(resourcesPath, "app-update.yml"),
+      "provider: github\nowner: Untrivial-ai\nrepo: agent-orchestrator\n",
+    );
+    const originalResourcesPath = Object.getOwnPropertyDescriptor(
+      process,
+      "resourcesPath",
+    );
+    Object.defineProperty(process, "resourcesPath", {
+      configurable: true,
+      value: resourcesPath,
+    });
+    // The newest entry is still uploading its manifest: the Atom feed would
+    // point electron-updater at it and 404, and the automatic path swallows
+    // that error, so the install would go silently stale (no sidebar row).
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify([
+          {
+            tag_name: "v1.0.1-nightly.202608231518",
+            draft: false,
+            prerelease: true,
+            assets: [{ name: "Agent.Orchestrator.dmg" }],
+          },
+          {
+            tag_name: "v1.0.1-nightly.202608231517",
+            draft: false,
+            prerelease: true,
+            assets: [{ name: platformManifest }],
+          },
+        ]),
+        { status: 200 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      const { module, autoUpdater } = await importAutoUpdater({
+        enabled: true,
+        channel: "nightly",
+        nightlyAck: true,
+        feature: null,
+      });
+
+      await module.startAutoUpdates(stateDir);
+
+      expect(autoUpdater.setFeedURL).toHaveBeenNthCalledWith(1, {
+        provider: "generic",
+        url: "https://github.com/Untrivial-ai/agent-orchestrator/releases/download/v1.0.1-nightly.202608231517",
+        channel: "nightly",
+        useMultipleRangeRequest: false,
+      });
+      expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+      // Later background checks start from the normal provider again.
+      expect(autoUpdater.setFeedURL).toHaveBeenNthCalledWith(2, {
+        provider: "github",
+        owner: "Untrivial-ai",
+        repo: "agent-orchestrator",
+      });
+    } finally {
+      if (originalResourcesPath) {
+        Object.defineProperty(process, "resourcesPath", originalResourcesPath);
+      } else {
+        Reflect.deleteProperty(process, "resourcesPath");
+      }
+      rmSync(resourcesPath, { recursive: true, force: true });
+    }
   });
 
   it("schedules only feature-pin retirement polling when automatic updates are disabled", async () => {
@@ -325,6 +515,7 @@ describe("startAutoUpdates", () => {
     expect(module.getUpdateStatus()).toEqual({
       state: "available",
       version: "2.0.0",
+      checkedAt: expect.any(Number),
     });
 
     autoUpdater.checkForUpdates.mockImplementationOnce(() => {
@@ -342,6 +533,7 @@ describe("startAutoUpdates", () => {
     expect(module.getUpdateStatus()).toEqual({
       state: "available",
       version: "2.0.0",
+      checkedAt: expect.any(Number),
     });
   });
 
@@ -358,6 +550,7 @@ describe("startAutoUpdates", () => {
     expect(module.getUpdateStatus()).toEqual({
       state: "available",
       version: "2.0.0",
+      checkedAt: expect.any(Number),
     });
 
     autoUpdater.checkForUpdates.mockImplementationOnce(() => {
@@ -370,7 +563,9 @@ describe("startAutoUpdates", () => {
     await flushMicrotasks();
     expect(module.getUpdateStatus()).toEqual({
       state: "downloading",
+      version: "2.1.0",
       percent: 42,
+      checkedAt: expect.any(Number),
     });
 
     updaterEvents.get("error")?.(err);
@@ -384,6 +579,7 @@ describe("startAutoUpdates", () => {
     expect(module.getUpdateStatus()).toEqual({
       state: "available",
       version: "2.0.0",
+      checkedAt: expect.any(Number),
     });
   });
 
@@ -424,6 +620,87 @@ describe("startAutoUpdates", () => {
       stagedAt,
       escalated: false,
     });
+  });
+
+  it("tells the renderer once automatic checks have failed three times over", async () => {
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    const { module, autoUpdater, updaterEvents, statusMessages } =
+      await importAutoUpdater();
+    // A manifest 404 on every check: the failure mode that strands a nightly
+    // install. It resets the net:: streak, so only the generic counter sees it.
+    const err = new Error(
+      'Cannot find nightly-mac.yml in the latest release artifacts: HttpError: 404 "method: GET url: https://example.invalid/nightly-mac.yml"',
+    );
+    autoUpdater.checkForUpdates.mockImplementation(() => {
+      updaterEvents.get("error")?.(err);
+      return Promise.resolve();
+    });
+
+    await module.startAutoUpdates(stateDir);
+    await module.startAutoUpdates(stateDir);
+    // Two failures are still a blip: nothing is broadcast at all.
+    expect(statusMessages()).toEqual([]);
+    expect(module.getUpdateStatus().checksFailing).toBeUndefined();
+
+    await module.startAutoUpdates(stateDir);
+
+    // The state stays truthful — the suppressed failure never replaces it —
+    // and the flag rides along so the sidebar can offer a retry.
+    expect(statusMessages().map((message) => message.payload)).toEqual([
+      expect.objectContaining({ state: "idle", checksFailing: true }),
+    ]);
+    expect(module.getUpdateStatus()).toEqual(
+      expect.objectContaining({ state: "idle", checksFailing: true }),
+    );
+    expect(consoleErrorSpy).toHaveBeenCalledWith(
+      "auto-update check failed:",
+      err,
+    );
+  });
+
+  it("announces a failing streak once, not once per failure", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { module, autoUpdater, updaterEvents, statusMessages } =
+      await importAutoUpdater();
+    autoUpdater.checkForUpdates.mockImplementation(() => {
+      updaterEvents.get("error")?.(new Error("HttpError: 404 nightly-mac.yml"));
+      return Promise.resolve();
+    });
+
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      await module.startAutoUpdates(stateDir);
+    }
+
+    // Six failures, one announcement: a check every 15 minutes must not become
+    // a status broadcast every 15 minutes.
+    expect(statusMessages()).toHaveLength(1);
+  });
+
+  it("clears the failing-check streak as soon as a check reaches an answer", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { module, autoUpdater, updaterEvents } = await importAutoUpdater();
+    autoUpdater.checkForUpdates.mockImplementation(() => {
+      updaterEvents.get("error")?.(new Error("HttpError: 404 nightly-mac.yml"));
+      return Promise.resolve();
+    });
+
+    await module.startAutoUpdates(stateDir);
+    await module.startAutoUpdates(stateDir);
+    await module.startAutoUpdates(stateDir);
+    expect(module.getUpdateStatus().checksFailing).toBe(true);
+
+    autoUpdater.checkForUpdates.mockImplementation(() => {
+      updaterEvents.get("update-not-available")?.();
+      return Promise.resolve();
+    });
+    await module.startAutoUpdates(stateDir);
+
+    expect(module.getUpdateStatus()).toEqual(
+      expect.objectContaining({ state: "not-available" }),
+    );
+    expect(module.getUpdateStatus().checksFailing).toBeUndefined();
   });
 
   it("does not overwrite a newer staged escalation when an automatic check fails", async () => {
@@ -513,7 +790,9 @@ describe("startAutoUpdates", () => {
     updaterEvents.get("download-progress")?.({ percent: 64 });
     expect(module.getUpdateStatus()).toEqual({
       state: "downloading",
+      version: "2.2.0",
       percent: 64,
+      checkedAt: expect.any(Number),
     });
 
     updaterEvents.get("error")?.(err);
@@ -529,6 +808,7 @@ describe("startAutoUpdates", () => {
       version: "2.1.0",
       stagedAt,
       escalated: true,
+      checkedAt: expect.any(Number),
     });
   });
 
@@ -611,6 +891,7 @@ describe("startAutoUpdates", () => {
     expect(module.getUpdateStatus()).toEqual({
       state: "error",
       message: "manual feed failed",
+      checkedAt: expect.any(Number),
     });
   });
 
@@ -628,6 +909,7 @@ describe("startAutoUpdates", () => {
       state: "error",
       message:
         "Couldn't check for updates — the update information was not found on the server.",
+      checkedAt: expect.any(Number),
     });
   });
 
@@ -664,6 +946,7 @@ describe("startAutoUpdates", () => {
       state: "error",
       message:
         "Couldn't check for updates — the update information was not found on the server.",
+      checkedAt: expect.any(Number),
     });
   });
 
@@ -722,6 +1005,39 @@ describe("startAutoUpdates", () => {
     );
   });
 
+  it("restores an earlier staged status immediately after the owned manual-check failure", async () => {
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const { module, autoUpdater, updaterEvents, statusMessages } =
+      await importAutoUpdater();
+    const err = new Error(
+      'Cannot find latest-mac.yml in the latest release artifacts (https://github.com/AgentWrapper/agent-orchestrator/releases/download/v0.10.1/latest-mac.yml):\nHttpError: 404 "method: GET url: https://github.com/AgentWrapper/agent-orchestrator/releases/download/v0.10.1/latest-mac.yml"',
+    );
+    autoUpdater.checkForUpdates.mockImplementationOnce(() => {
+      updaterEvents.get("update-downloaded")?.({ version: "2.1.0" });
+      return Promise.resolve();
+    });
+    await module.checkForUpdatesNow(stateDir, {
+      requestId: "earlier-download",
+    });
+
+    autoUpdater.checkForUpdates.mockRejectedValueOnce(err);
+    await module.checkForUpdatesNow(stateDir, {
+      requestId: "manual-update",
+    });
+
+    expect(statusMessages().slice(-2).map((message) => message.payload)).toEqual([
+      expect.objectContaining({
+        state: "error",
+        requestId: "manual-update",
+      }),
+      expect.objectContaining({
+        state: "downloaded",
+        version: "2.1.0",
+        requestId: "earlier-download",
+      }),
+    ]);
+  });
+
   it("still surfaces non-manifest 404 errors", async () => {
     const { module, updaterEvents } = await importAutoUpdater();
     const err = new Error(
@@ -734,7 +1050,231 @@ describe("startAutoUpdates", () => {
     expect(module.getUpdateStatus()).toEqual({
       state: "error",
       message: err.message,
+      checkedAt: expect.any(Number),
     });
+  });
+
+  it("flags net errors on a rejected manual check", async () => {
+    const { module, autoUpdater } = await importAutoUpdater();
+    autoUpdater.checkForUpdates.mockRejectedValueOnce(new Error("net::ERR_FAILED"));
+
+    await module.checkForUpdatesNow(stateDir);
+
+    expect(module.getUpdateStatus()).toEqual({
+      state: "error",
+      message: "net::ERR_FAILED",
+      netError: true,
+      checkedAt: expect.any(Number),
+    });
+  });
+
+  it("flags net errors on a net:: error event during a manual check", async () => {
+    const { module, updaterEvents } = await importAutoUpdater();
+
+    await module.checkForUpdatesNow(stateDir);
+    updaterEvents.get("error")?.(new Error("net::ERR_FAILED"));
+
+    expect(module.getUpdateStatus()).toEqual({
+      state: "error",
+      message: "net::ERR_FAILED",
+      netError: true,
+      checkedAt: expect.any(Number),
+    });
+  });
+
+  it("keeps non-net manual check errors verbatim", async () => {
+    const { module, autoUpdater } = await importAutoUpdater();
+    autoUpdater.checkForUpdates.mockRejectedValueOnce(new Error("boom"));
+
+    await module.checkForUpdatesNow(stateDir);
+
+    expect(module.getUpdateStatus()).toEqual({
+      state: "error",
+      message: "boom",
+      checkedAt: expect.any(Number),
+    });
+  });
+
+  it("nudges a restart after three consecutive net:: automatic-check failures", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { module, autoUpdater, updaterEvents } = await importAutoUpdater();
+    autoUpdater.checkForUpdates.mockImplementation(() => {
+      updaterEvents.get("checking-for-update")?.();
+      updaterEvents.get("error")?.(new Error("net::ERR_FAILED"));
+      return Promise.resolve();
+    });
+
+    await module.startAutoUpdates(stateDir);
+    await module.startAutoUpdates(stateDir);
+    // Below the threshold the suppressed automatic failure stays fully silent.
+    expect(module.getUpdateStatus()).toEqual({ state: "idle" });
+
+    await module.startAutoUpdates(stateDir);
+
+    expect(module.getUpdateStatus()).toEqual({
+      state: "idle",
+      staleCheckNudge: true,
+      checksFailing: true,
+    });
+  });
+
+  it("does not nudge for non-net automatic-check failures", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { module, autoUpdater, updaterEvents } = await importAutoUpdater();
+    autoUpdater.checkForUpdates.mockImplementation(() => {
+      updaterEvents.get("checking-for-update")?.();
+      updaterEvents.get("error")?.(new Error("HttpError: 500"));
+      return Promise.resolve();
+    });
+
+    await module.startAutoUpdates(stateDir);
+    await module.startAutoUpdates(stateDir);
+    await module.startAutoUpdates(stateDir);
+
+    // No restart guidance: the network stack was never the problem. The generic
+    // failing-checks flag still trips, because three failed checks in a row
+    // leave the install just as stranded.
+    expect(module.getUpdateStatus().staleCheckNudge).toBeUndefined();
+    expect(module.getUpdateStatus()).toEqual({
+      state: "idle",
+      checksFailing: true,
+    });
+  });
+
+  it("does not nudge when a non-net failure breaks the net:: streak", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { module, autoUpdater, updaterEvents } = await importAutoUpdater();
+
+    const netFail = () => {
+      updaterEvents.get("checking-for-update")?.();
+      updaterEvents.get("error")?.(new Error("net::ERR_FAILED"));
+      return Promise.resolve();
+    };
+    const httpFail = () => {
+      updaterEvents.get("checking-for-update")?.();
+      updaterEvents.get("error")?.(new Error("HttpError: 500"));
+      return Promise.resolve();
+    };
+
+    autoUpdater.checkForUpdates.mockImplementation(netFail);
+    await module.startAutoUpdates(stateDir);
+    await module.startAutoUpdates(stateDir);
+    autoUpdater.checkForUpdates.mockImplementation(httpFail);
+    await module.startAutoUpdates(stateDir);
+    autoUpdater.checkForUpdates.mockImplementation(netFail);
+    await module.startAutoUpdates(stateDir);
+
+    // net, net, non-net, net → the streak resets on the non-net failure, so the
+    // lone trailing net error stays below the threshold (#3526). Four failed
+    // checks is still four failed checks, so the generic flag trips.
+    expect(module.getUpdateStatus().staleCheckNudge).toBeUndefined();
+    expect(module.getUpdateStatus()).toEqual({
+      state: "idle",
+      checksFailing: true,
+    });
+  });
+
+  it("counts one failure when an automatic check both emits error and rejects", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { module, autoUpdater, updaterEvents } = await importAutoUpdater();
+    autoUpdater.checkForUpdates.mockImplementation(() => {
+      updaterEvents.get("checking-for-update")?.();
+      updaterEvents.get("error")?.(new Error("net::ERR_FAILED"));
+      return Promise.reject(new Error("net::ERR_FAILED"));
+    });
+
+    // Two checks that each surface the failure twice must not reach the
+    // threshold of three.
+    await module.startAutoUpdates(stateDir);
+    await module.startAutoUpdates(stateDir);
+    expect(module.getUpdateStatus()).toEqual({ state: "idle" });
+
+    await module.startAutoUpdates(stateDir);
+    expect(module.getUpdateStatus()).toEqual({
+      state: "idle",
+      staleCheckNudge: true,
+      checksFailing: true,
+    });
+  });
+
+  it("surfaces the nudge when automatic checks reject without an error event", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { module, autoUpdater, updaterEvents } = await importAutoUpdater();
+    autoUpdater.checkForUpdates.mockImplementation(() => {
+      updaterEvents.get("checking-for-update")?.();
+      return Promise.reject(new Error("net::ERR_FAILED"));
+    });
+
+    await module.startAutoUpdates(stateDir);
+    await module.startAutoUpdates(stateDir);
+    // Restored to the pre-check status (not stuck on "checking"), and no nudge
+    // below the threshold.
+    expect(module.getUpdateStatus()).toEqual({ state: "idle" });
+
+    await module.startAutoUpdates(stateDir);
+    expect(module.getUpdateStatus()).toEqual({
+      state: "idle",
+      staleCheckNudge: true,
+      checksFailing: true,
+    });
+  });
+
+  it("stamps the nudge on getUpdateStatus even when no broadcast carried it", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { module, autoUpdater, updaterEvents, statusMessages } =
+      await importAutoUpdater();
+    // No checking-for-update: there is no prior status to restore, so nothing
+    // is broadcast until the streak itself becomes news.
+    autoUpdater.checkForUpdates.mockImplementation(() => {
+      updaterEvents.get("error")?.(new Error("net::ERR_FAILED"));
+      return Promise.resolve();
+    });
+
+    await module.startAutoUpdates(stateDir);
+    await module.startAutoUpdates(stateDir);
+    await module.startAutoUpdates(stateDir);
+
+    // One broadcast, from crossing the threshold, carrying the unchanged state.
+    expect(statusMessages().map((message) => message.payload)).toEqual([
+      expect.objectContaining({
+        state: "idle",
+        staleCheckNudge: true,
+        checksFailing: true,
+      }),
+    ]);
+    expect(module.getUpdateStatus()).toEqual({
+      state: "idle",
+      staleCheckNudge: true,
+      checksFailing: true,
+    });
+  });
+
+  it("clears the nudge once a check succeeds again", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { module, autoUpdater, updaterEvents } = await importAutoUpdater();
+    autoUpdater.checkForUpdates.mockImplementation(() => {
+      updaterEvents.get("checking-for-update")?.();
+      updaterEvents.get("error")?.(new Error("net::ERR_FAILED"));
+      return Promise.resolve();
+    });
+
+    await module.startAutoUpdates(stateDir);
+    await module.startAutoUpdates(stateDir);
+    await module.startAutoUpdates(stateDir);
+    expect(module.getUpdateStatus()).toEqual({
+      state: "idle",
+      staleCheckNudge: true,
+      checksFailing: true,
+    });
+
+    autoUpdater.checkForUpdates.mockImplementation(() => {
+      updaterEvents.get("checking-for-update")?.();
+      updaterEvents.get("update-not-available")?.();
+      return Promise.resolve();
+    });
+    await module.startAutoUpdates(stateDir);
+
+    expect(module.getUpdateStatus()).toEqual({ state: "not-available", checkedAt: expect.any(Number) });
   });
 
   it("logs settings failures during automatic checks and retries on later ticks", async () => {
@@ -1003,6 +1543,7 @@ describe("startAutoUpdates", () => {
     expect(module.getUpdateStatus()).toEqual({
       state: "available",
       version: "1.9.0",
+      checkedAt: expect.any(Number),
     });
 
     automaticCheck.resolve();
@@ -1012,6 +1553,7 @@ describe("startAutoUpdates", () => {
       state: "available",
       version: "2.0.0-pr2709.1",
       requestId: "feature-2709",
+      checkedAt: expect.any(Number),
     });
   });
 
@@ -1035,7 +1577,7 @@ describe("startAutoUpdates", () => {
     );
   });
 
-  it("starts and stops the hourly scheduler when settings are enabled at runtime", async () => {
+  it("reconciles the automatic scheduler when settings change at runtime", async () => {
     vi.useFakeTimers();
     const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
     const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
@@ -1061,6 +1603,13 @@ describe("startAutoUpdates", () => {
     expect(setIntervalSpy.mock.calls.map(([, delay]) => delay)).toContain(
       60 * 60 * 1000,
     );
+
+    await module.setUpdateSettings(stateDir, {
+      ...current,
+      channel: "nightly",
+      nightlyAck: true,
+    });
+    expect(latestInterval(setIntervalSpy).delay).toBe(15 * 60 * 1000);
 
     await module.setUpdateSettings(stateDir, { ...current, enabled: false });
     expect(clearIntervalSpy).toHaveBeenCalled();
@@ -1229,5 +1778,226 @@ describe("returnToHome", () => {
 
     expect(updateUpdateSettings).not.toHaveBeenCalled();
     expect(autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+  });
+});
+
+// stubProcess swaps process.platform/execPath for one test. The install
+// preflight reads both at call time, so no module re-import is needed after
+// the swap, but the restore MUST run even when the assertion throws.
+function stubProcess(platform: NodeJS.Platform, execPath: string): () => void {
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const originalExecPath = Object.getOwnPropertyDescriptor(process, "execPath")!;
+  Object.defineProperty(process, "platform", { value: platform });
+  Object.defineProperty(process, "execPath", { value: execPath });
+  return () => {
+    Object.defineProperty(process, "platform", originalPlatform);
+    Object.defineProperty(process, "execPath", originalExecPath);
+  };
+}
+
+// Builds a real bundle-shaped tree so the writability checks run against the
+// filesystem rather than a stub. Returns the exec path inside it.
+function makeBundle(): { root: string; bundle: string; execPath: string } {
+  const root = mkdtempSync(nodePath.join(os.tmpdir(), "ao-updater-perm-"));
+  const bundle = nodePath.join(root, "Agent Orchestrator.app");
+  mkdirSync(nodePath.join(bundle, "Contents", "MacOS"), { recursive: true });
+  return {
+    root,
+    bundle,
+    execPath: nodePath.join(bundle, "Contents", "MacOS", "agent-orchestrator"),
+  };
+}
+
+const TRANSLOCATED_EXEC_PATH =
+  "/private/var/folders/hg/vkmz93d1T/T/AppTranslocation/0AC4-11EE/d/Agent Orchestrator.app/Contents/MacOS/agent-orchestrator";
+
+describe("quitAndInstallUpdate", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.resetModules();
+  });
+
+  it("shows an actionable dialog instead of installing when running translocated on macOS", async () => {
+    const restore = stubProcess("darwin", TRANSLOCATED_EXEC_PATH);
+    try {
+      const { module, autoUpdater, dialog } = await importAutoUpdater();
+
+      module.quitAndInstallUpdate();
+
+      expect(autoUpdater.quitAndInstall).not.toHaveBeenCalled();
+      expect(dialog.showMessageBox).toHaveBeenCalledTimes(1);
+      const box = dialog.showMessageBox.mock.calls[0][0] as {
+        message: string;
+        detail: string;
+      };
+      expect(box.detail).toContain("/Applications");
+    } finally {
+      restore();
+    }
+  });
+
+  it("shows the dialog when the app bundle is not writable", async () => {
+    const { root, bundle, execPath } = makeBundle();
+    chmodSync(bundle, 0o555);
+    const restore = stubProcess("darwin", execPath);
+    try {
+      const { module, autoUpdater, dialog } = await importAutoUpdater();
+
+      module.quitAndInstallUpdate();
+
+      expect(autoUpdater.quitAndInstall).not.toHaveBeenCalled();
+      expect(dialog.showMessageBox).toHaveBeenCalledTimes(1);
+    } finally {
+      restore();
+      chmodSync(bundle, 0o755);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // The correction to #3529's check: ShipIt swaps by moving the bundle aside
+  // and moving the new one in, so a writable bundle inside an unwritable
+  // PARENT still fails, silently, exactly like the case above.
+  it("shows the dialog when the enclosing directory is not writable", async () => {
+    const { root, bundle, execPath } = makeBundle();
+    chmodSync(root, 0o555);
+    const restore = stubProcess("darwin", execPath);
+    try {
+      const { module, autoUpdater, dialog } = await importAutoUpdater();
+
+      module.quitAndInstallUpdate();
+
+      expect(autoUpdater.quitAndInstall).not.toHaveBeenCalled();
+      expect(dialog.showMessageBox).toHaveBeenCalledTimes(1);
+      const box = dialog.showMessageBox.mock.calls[0][0] as { detail: string };
+      expect(box.detail).toContain(root);
+      // Must NOT tell a user already sitting in /Applications to move there.
+      expect(box.detail).not.toContain("move Agent Orchestrator.app into /Applications");
+    } finally {
+      restore();
+      chmodSync(root, 0o755);
+      chmodSync(bundle, 0o755);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("installs when both the bundle and its parent are writable", async () => {
+    const { root, execPath } = makeBundle();
+    const restore = stubProcess("darwin", execPath);
+    try {
+      const { module, autoUpdater, dialog } = await importAutoUpdater();
+
+      module.quitAndInstallUpdate();
+
+      expect(dialog.showMessageBox).not.toHaveBeenCalled();
+      expect(autoUpdater.quitAndInstall).toHaveBeenCalledWith(false, true);
+    } finally {
+      restore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails open and installs when the derived bundle path does not exist", async () => {
+    const restore = stubProcess(
+      "darwin",
+      "/nonexistent-ao-test/Agent Orchestrator.app/Contents/MacOS/agent-orchestrator",
+    );
+    try {
+      const { module, autoUpdater, dialog } = await importAutoUpdater();
+
+      module.quitAndInstallUpdate();
+
+      expect(dialog.showMessageBox).not.toHaveBeenCalled();
+      expect(autoUpdater.quitAndInstall).toHaveBeenCalledWith(false, true);
+    } finally {
+      restore();
+    }
+  });
+
+  // Under `npm start` and in tests execPath is a bare node/electron binary, so
+  // the derived path is an unrelated ancestor dir. Its permissions must not
+  // decide anything.
+  it("fails open when execPath is not inside a .app bundle", async () => {
+    const restore = stubProcess("darwin", "/usr/bin/node");
+    try {
+      const { module, autoUpdater, dialog } = await importAutoUpdater();
+
+      module.quitAndInstallUpdate();
+
+      expect(dialog.showMessageBox).not.toHaveBeenCalled();
+      expect(autoUpdater.quitAndInstall).toHaveBeenCalledWith(false, true);
+    } finally {
+      restore();
+    }
+  });
+
+  it("never blocks off macOS, even for translocation-looking paths", async () => {
+    const restore = stubProcess("win32", TRANSLOCATED_EXEC_PATH);
+    try {
+      const { module, autoUpdater, dialog } = await importAutoUpdater();
+
+      module.quitAndInstallUpdate();
+
+      expect(dialog.showMessageBox).not.toHaveBeenCalled();
+      expect(autoUpdater.quitAndInstall).toHaveBeenCalledWith(false, true);
+    } finally {
+      restore();
+    }
+  });
+
+  it("does nothing when the app is not packaged", async () => {
+    const restore = stubProcess("darwin", TRANSLOCATED_EXEC_PATH);
+    try {
+      const { module, autoUpdater, dialog } = await importAutoUpdater({
+        enabled: true,
+        channel: "latest",
+        nightlyAck: false,
+        feature: null,
+      }, { isPackaged: false });
+
+      module.quitAndInstallUpdate();
+
+      expect(dialog.showMessageBox).not.toHaveBeenCalled();
+      expect(autoUpdater.quitAndInstall).not.toHaveBeenCalled();
+    } finally {
+      restore();
+    }
+  });
+});
+
+// The other half of #3527: the button was guarded but install-on-quit was not,
+// so quitting stayed a silent dead end. Every check path must reflect the same
+// verdict the button does.
+describe("install-on-quit policy", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.resetModules();
+  });
+
+  it("disables install-on-quit when the location cannot be installed to", async () => {
+    const restore = stubProcess("darwin", TRANSLOCATED_EXEC_PATH);
+    try {
+      const { module, autoUpdater } = await importAutoUpdater();
+
+      await module.startAutoUpdates("/tmp/ao-state");
+
+      expect(autoUpdater.autoInstallOnAppQuit).toBe(false);
+    } finally {
+      restore();
+    }
+  });
+
+  it("leaves install-on-quit on for an installable location", async () => {
+    const { root, execPath } = makeBundle();
+    const restore = stubProcess("darwin", execPath);
+    try {
+      const { module, autoUpdater } = await importAutoUpdater();
+
+      await module.startAutoUpdates("/tmp/ao-state");
+
+      expect(autoUpdater.autoInstallOnAppQuit).toBe(true);
+    } finally {
+      restore();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

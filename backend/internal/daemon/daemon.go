@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -19,6 +20,8 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/modelcatalog"
 	chatdriverregistry "github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/registry"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/runtimeselect"
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/systemexec"
+	"github.com/aoagents/agent-orchestrator/backend/internal/autoreview"
 	"github.com/aoagents/agent-orchestrator/backend/internal/browserruntime"
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/daemon/supervisor"
@@ -27,8 +30,10 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
 	"github.com/aoagents/agent-orchestrator/backend/internal/mobilebridge"
 	"github.com/aoagents/agent-orchestrator/backend/internal/notify"
+	"github.com/aoagents/agent-orchestrator/backend/internal/observe/sentryobs"
 	usagepipeline "github.com/aoagents/agent-orchestrator/backend/internal/observe/usage"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/presence"
 	"github.com/aoagents/agent-orchestrator/backend/internal/preview"
 	"github.com/aoagents/agent-orchestrator/backend/internal/previewserver"
 	"github.com/aoagents/agent-orchestrator/backend/internal/push"
@@ -42,11 +47,29 @@ import (
 	prsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/pr"
 	projectsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/project"
 	settingssvc "github.com/aoagents/agent-orchestrator/backend/internal/service/settings"
+	"github.com/aoagents/agent-orchestrator/backend/internal/service/systemcheck"
+	"github.com/aoagents/agent-orchestrator/backend/internal/service/systeminstall"
 	usagesvc "github.com/aoagents/agent-orchestrator/backend/internal/service/usage"
 	"github.com/aoagents/agent-orchestrator/backend/internal/skillassets"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 	"github.com/aoagents/agent-orchestrator/backend/internal/terminal"
 )
+
+// sentryEnvironment maps the daemon's app version to a Sentry environment so a
+// nightly/edge build's issues do not mix with stable release health.
+func sentryEnvironment(version string) string {
+	v := strings.ToLower(strings.TrimSpace(version))
+	switch {
+	case v == "":
+		return "unknown"
+	case strings.Contains(v, "nightly"):
+		return "nightly"
+	case strings.Contains(v, "edge") || strings.Contains(v, "pr"):
+		return "development"
+	default:
+		return "stable"
+	}
+}
 
 // Run starts the daemon and blocks until it exits. SIGINT/SIGTERM drive
 // graceful shutdown through the HTTP server and background workers.
@@ -112,6 +135,21 @@ func Run() error {
 
 	telemetrySink := newTelemetrySink(cfg, store, log)
 	defer func() { _ = telemetrySink.Close(context.Background()) }()
+	// Daemon Sentry: captures genuine 5xx/panics with their Go stack. Gated on
+	// the same consent switch as the remote telemetry sink (cfg.Telemetry.Events)
+	// so a user who has turned telemetry off never has faults reported, and a
+	// no-op besides unless a DSN is set. Flushed on shutdown so buffered faults
+	// send.
+	if cfg.Telemetry.Events {
+		if err := sentryobs.Init(sentryobs.Config{
+			DSN:         cfg.Telemetry.SentryDSN,
+			Release:     cfg.Telemetry.AppVersion,
+			Environment: sentryEnvironment(cfg.Telemetry.AppVersion),
+		}); err != nil {
+			log.Warn("daemon sentry disabled", "err", err)
+		}
+		defer sentryobs.Flush(2 * time.Second)
+	}
 	telemetrySink.Emit(context.Background(), ports.TelemetryEvent{
 		Name:       "ao.daemon.started",
 		Source:     "daemon",
@@ -133,11 +171,11 @@ func Run() error {
 		return err
 	}
 
-	// Terminal streaming: the selected runtime (tmux on macOS/Linux, conpty on Windows) supplies the
+	// Terminal streaming: the selected platform runtime supplies the
 	// attach Stream and liveness; the CDC broadcaster feeds the session-state channel. The manager
 	// is handed to httpd, which mounts it at /mux. Raw PTY bytes never flow
 	// through the CDC change_log -- only session-state events do.
-	runtimeAdapter := runtimeselect.New(log)
+	runtimeAdapter := runtimeselect.New(log, cfg.RunFilePath)
 	managedPreview := previewserver.New(log, cfg.DataDir)
 	termMgr := terminal.NewManager(runtimeAdapter, cdcPipe.Broadcaster, log)
 	defer termMgr.Close()
@@ -186,10 +224,12 @@ func Run() error {
 	chatDrivers := chatdriverregistry.Build(log)
 
 	// Daemon-owned preferences. The store's type is field-compatible with the
-	// service's, adapted here so neither package imports the other.
+	// service's, adapted here so neither package imports the other. Offering
+	// gates ride along: they are boot-time config, not stored preferences.
 	settingsSvc := settingssvc.New(
 		settingsStore{store: store},
 		chatDrivers,
+		settingssvc.OfferingFromConfig(cfg),
 		func() time.Time { return time.Now().UTC() },
 	)
 
@@ -207,10 +247,15 @@ func Run() error {
 				return chatsvc.ConversationRows{}, err
 			}
 			return chatsvc.ConversationRows{
-				Conversation: rows.Conversation,
-				Turns:        rows.Turns,
-				Messages:     rows.Messages,
-				Activities:   rows.Activities,
+				Conversation:                     rows.Conversation,
+				ActiveBranch:                     rows.ActiveBranch,
+				EditFloorSequence:                rows.EditFloorSequence,
+				NativeForkAvailableAfterSequence: rows.NativeForkAvailableAfterSequence,
+				Turns:                            rows.Turns,
+				Messages:                         rows.Messages,
+				Activities:                       rows.Activities,
+				BranchPoints:                     rows.BranchPoints,
+				BranchedFromEarlierMessage:       rows.BranchedFromEarlierMessage,
 			}, nil
 		}),
 		PageReader: chatsvc.SnapshotPageReaderFunc(func(ctx context.Context, conversationID string, beforeSequence, limit int64) (chatsvc.ConversationRows, error) {
@@ -219,12 +264,17 @@ func Run() error {
 				return chatsvc.ConversationRows{}, err
 			}
 			return chatsvc.ConversationRows{
-				Conversation:   rows.Conversation,
-				Turns:          rows.Turns,
-				Messages:       rows.Messages,
-				Activities:     rows.Activities,
-				OldestSequence: rows.OldestSequence,
-				HasMoreBefore:  rows.HasMoreBefore,
+				Conversation:                     rows.Conversation,
+				ActiveBranch:                     rows.ActiveBranch,
+				EditFloorSequence:                rows.EditFloorSequence,
+				NativeForkAvailableAfterSequence: rows.NativeForkAvailableAfterSequence,
+				Turns:                            rows.Turns,
+				Messages:                         rows.Messages,
+				Activities:                       rows.Activities,
+				BranchPoints:                     rows.BranchPoints,
+				BranchedFromEarlierMessage:       rows.BranchedFromEarlierMessage,
+				OldestSequence:                   rows.OldestSequence,
+				HasMoreBefore:                    rows.HasMoreBefore,
 			}, nil
 		}),
 		Drivers: chatDrivers,
@@ -235,7 +285,15 @@ func Run() error {
 		NewID:    uuid.NewString,
 	})
 
-	sessionSvc, reviewSvc, sessMgr, err := startSession(ctx, cfg, runtimeAdapter, store, lcStack.LCM, messenger, telemetrySink, agents, managedPreview, browserBroker, browserAuthority, chatLauncher{svc: chatSvc}, settingsSvc, log)
+	// Build the multi-tracker dispatching to both GitHub and GitLab once,
+	// shared between the session service and the intake observer below.
+	// Env-configured tokens are validated eagerly here; CLI credential probing
+	// (`gh auth token`) stays lazy inside the multi-tracker so boot is not
+	// blocked. May be nil (no usable credentials) — the session service's
+	// nil-guard and the intake resolver's backoff both tolerate that
+	// (issue #2685).
+	tracker := newMultiTracker(cfg.GitLab, log)
+	sessionSvc, reviewSvc, sessMgr, err := startSession(ctx, cfg, runtimeAdapter, store, lcStack.LCM, messenger, telemetrySink, agents, managedPreview, browserBroker, browserAuthority, chatLauncher{svc: chatSvc}, settingsSvc, tracker, log)
 	if err != nil {
 		stop()
 		lcStack.Stop()
@@ -244,9 +302,15 @@ func Run() error {
 		}
 		return fmt.Errorf("wire session service: %w", err)
 	}
+
+	// servers isn't clobbered. See preview_wiring.go (issue #4500).
+	wireManagedPreviewExit(managedPreview, sessionSvc, log)
 	sessMgr.SetTerminalInputGate(termMgr)
-	lifecycleMessenger.Bind(sessMgr)
+	lifecycleMessenger.Bind(sessionLifecycleMessenger{sessMgr})
 	lcStack.LCM.SetCompletionTerminator(sessMgr)
+	lcStack.LCM.SetSessionInputLease(sessMgr)
+	lcStack.LCM.SetSessionOperationGate(sessMgr)
+	termMgr.SetSessionInputLease(sessMgr)
 	projectSvc := projectsvc.NewWithDeps(projectsvc.Deps{Store: store, Sessions: sessionSvc, DefaultHarness: domain.AgentHarness(cfg.Agent), Telemetry: telemetrySink})
 	if err := seedScratchProjectOnBoot(ctx, cfg, projectSvc); err != nil {
 		stop()
@@ -256,14 +320,12 @@ func Run() error {
 		}
 		return err
 	}
-	lcStack.trackerDone = startTrackerIntake(ctx, store, sessionSvc, log)
+	lcStack.trackerDone = startTrackerIntake(ctx, store, sessionSvc, tracker, log)
 
-	agentSvc := agentsvc.NewWithDeps(agentsvc.Deps{Cache: store, Discoverer: modelcatalog.Discoverer{}, Projects: store})
-	go func() {
-		if _, err := agentSvc.Refresh(ctx); err != nil {
-			log.Warn("initial agent catalog refresh failed", "err", err)
-		}
-	}()
+	agentSvc := agentsvc.NewWithDeps(agentsvc.Deps{Cache: store, InventoryCache: store, Discoverer: modelcatalog.Discoverer{}, Projects: store, Sessions: store})
+	hostCommands := systemexec.Adapter{}
+	systemChecks := systemcheck.New(agentSvc, hostCommands)
+	systemInstall := systeminstall.New(hostCommands, hostCommands)
 
 	// Connect Mobile: the bridge service needs the LAN listener, but the LAN
 	// listener needs the built router's handler, which only exists once srv is
@@ -290,8 +352,25 @@ func Run() error {
 	var (
 		usageCollector *usagesvc.Collector
 		usagePipeline  *usagepipeline.Pipeline
+		usagePricing   *usagePricingRuntime
 	)
-	if roots, rootsErr := usagesvc.DefaultSourceRoots(ctx); rootsErr != nil {
+	if pricingRuntime, pricingErr := newUsagePricingRuntime(usagePricingRuntimeConfig{
+		DataDir: cfg.DataDir,
+		Store:   store,
+		Logger:  log,
+	}); pricingErr != nil {
+		log.Warn("usage pricing disabled", "err", pricingErr)
+	} else {
+		usagePricing = pricingRuntime
+		if pricingErr := pricingRuntime.Start(ctx); pricingErr != nil {
+			log.Warn("usage pricing startup failed; continuing without catalog enrichment", "err", pricingErr)
+		}
+		defer func() {
+			stop()
+			usagePricing.Wait()
+		}()
+	}
+	if roots, rootsErr := usagesvc.DefaultSourceRoots(ctx, cfg.DataDir); rootsErr != nil {
 		log.Warn("usage collection disabled", "err", rootsErr)
 	} else {
 		usageCollector = usagesvc.NewCollector(store, roots, func(reconcile bool) {
@@ -304,12 +383,19 @@ func Run() error {
 				usagePipeline.NotifyInventoryChanged()
 			}
 		})
-		ingestor := usagepipeline.NewIngestor(store, usagepipeline.IngestorConfig{})
-		usagePipeline = usagepipeline.NewPipeline(store, ingestor, []string{
-			roots.ClaudeProjects,
-			roots.CodexSessions,
-			roots.CodexArchived,
-		}, usagepipeline.CoordinatorConfig{
+		if usagePricing != nil {
+			usageCollector.OnRouteResolved(usagePricing.RepairLegacyAttribution)
+		}
+		ingestorConfig := usagepipeline.IngestorConfig{}
+		if usagePricing != nil {
+			ingestorConfig.Pricing = usagePricing.Manager()
+			ingestorConfig.OnPricingError = func(err error) {
+				log.Warn("usage event pricing failed", "err", err)
+			}
+			ingestorConfig.RequestAttributionRepair = usagePricing.RepairLegacyAttribution
+		}
+		ingestor := usagepipeline.NewIngestor(store, ingestorConfig)
+		usagePipeline = usagepipeline.NewPipeline(store, ingestor, usagePipelineWatchRoots(roots), usagepipeline.CoordinatorConfig{
 			Logger:     log,
 			Initialize: usageCollector.BackfillActive,
 			Reconcile: func(reconcileCtx context.Context) error {
@@ -319,29 +405,62 @@ func Run() error {
 		})
 		lcStack.LCM.SetUsageFinalizer(usageCollector)
 	}
-	lcStack.scmDone = startSCMObserver(ctx, store, lcStack.LCM, log)
+	lcStack.scmDone = startSCMObserver(ctx, store, lcStack.LCM, cfg.GitLab, log)
 	var prActions prsvc.ActionManager
-	if mergeProvider, mergeErr := newGitHubSCMProvider(log); mergeErr != nil {
-		logSCMProviderDisabled(log, mergeErr)
+	prReader := newMultiSCMProvider(cfg.GitLab, log)
+	prMerger := newMultiSCMMerger(cfg.GitLab, log)
+	if prReader != nil && prMerger != nil {
+		prActions = prsvc.NewActionService(prsvc.ActionDeps{Store: store, Merger: prMerger, Reader: prReader})
 	} else {
-		prActions = prsvc.NewActionService(prsvc.ActionDeps{Store: store, Merger: mergeProvider, Reader: mergeProvider})
+		log.Warn("pr action service disabled: no usable SCM provider")
 	}
+
+	// Durable agent-switch and interface-transition recovery is the startup
+	// safety boundary. The in-memory input fence disappeared with the previous
+	// daemon; if AO cannot prove and close every active saga, do not bind a
+	// usable API with user input accidentally reopened. Runtime/worktree
+	// restoration follows in the background after the listener is live.
+	if reconcileErr := sessMgr.ReconcileStartupSafety(ctx); reconcileErr != nil {
+		stop()
+		managedPreview.Close()
+		lcStack.Stop()
+		if cdcErr := cdcPipe.Stop(); cdcErr != nil {
+			log.Error("cdc pipeline shutdown", "err", cdcErr)
+		}
+		return fmt.Errorf("reconcile sessions on boot: %w", reconcileErr)
+	}
+	autoReview := autoreview.New(store, reviewSvc, autoreview.Config{Logger: log})
+	lcStack.autoReviewDone = autoReview.Start(ctx)
 	// Push-device registry: persisted phones that receive OS push notifications.
 	// A load failure must not block boot — degrade to no push rather than refusing
 	// to start the daemon. pushRegistry (interface) is assigned only when load
 	// succeeds so a failure leaves a true nil interface (not a non-nil interface
 	// wrapping a nil pointer), which the controller's nil guard relies on to
 	// return 501. pushDevices keeps the concrete registry for the dispatcher.
+	// deviceRoster (interface) mirrors the same nil-guard as pushRegistry: it is
+	// assigned only when load succeeds, so a failed load leaves a true nil
+	// interface rather than a non-nil interface wrapping a nil *DeviceRegistry
+	// (which would panic on first method call). The roster controller answers
+	// 503 DEVICE_REGISTRY_UNAVAILABLE in that state instead of crashing or
+	// silently no-oping.
 	var (
 		pushRegistry controllers.PushRegistry
 		pushDevices  *mobilebridge.DeviceRegistry
+		deviceRoster controllers.DeviceRoster
 	)
 	if reg, regErr := mobilebridge.LoadRegistry(mobilebridge.PushDevicesPath(cfg.DataDir)); regErr != nil {
 		log.Warn("load push device registry failed; push notifications disabled", "err", regErr)
 	} else {
 		pushRegistry = reg
 		pushDevices = reg
+		deviceRoster = reg
 	}
+
+	// One presence tracker instance shared by APIDeps.Presence (the
+	// heartbeat middleware that touches it) and APIDeps.DeviceLive (the roster
+	// controller that reads it) — must be the same instance or every device
+	// would silently report offline.
+	presenceTracker := presence.NewTracker()
 
 	// Push dispatcher: an additive notification-hub subscriber that relays each
 	// new notification to every registered device via the Expo Push Service. Runs
@@ -355,12 +474,18 @@ func Run() error {
 	srv, err := httpd.NewWithDeps(cfg, log, termMgr, httpd.APIDeps{
 		Projects:           projectSvc,
 		Agents:             agentSvc,
+		SystemChecks:       systemChecks,
+		Installer:          systemInstall,
 		Sessions:           sessionSvc,
+		DesktopWorkspaces:  sessionSvc,
 		PRs:                prActions,
 		Reviews:            reviewSvc,
 		Notifications:      notifier,
 		NotificationStream: notificationHub,
 		Push:               pushRegistry,
+		Presence:           presenceTracker,
+		DeviceRoster:       deviceRoster,
+		DeviceLive:         presenceTracker,
 		Import:             importsvc.New(importsvc.Deps{Store: store}),
 		ShellTerminals:     shellTermSvc,
 		Conversations:      chatSvc,
@@ -416,26 +541,18 @@ func Run() error {
 
 	// Restore Connect Mobile across a daemon restart: if the bridge was left
 	// enabled, re-arm the listener on its last port with the same password
-	// hash so an already-paired phone keeps working with no new password.
+	// hash so an already-paired phone keeps working with no new password, and
+	// (via bs.RestoreOnBoot) re-apply the secure-pairing proxy against the
+	// port Start actually bound. Routed through bs, not lan directly, so the
+	// proxy never gets pinned to a dead port after an ephemeral fallback.
 	// Best-effort: never blocks boot.
-	if err := restoreMobileOnBoot(mobilebridge.Path(cfg.DataDir), lan); err != nil {
+	if err := restoreMobileOnBoot(mobilebridge.Path(cfg.DataDir), bs); err != nil {
 		log.Warn("restore mobile bridge on boot failed", "err", err)
 	}
 
-	// Reconcile sessions on boot: adopt crash-surviving runtimes, capture and
-	// terminate dead ones, reap leaked tmux, then restore shutdown-saved
-	// sessions. Best-effort: a failure is logged but never blocks boot. Placed
-	// before srv.Run so sessions are consistent before the server serves.
-	if reconcileErr := sessMgr.Reconcile(ctx); reconcileErr != nil {
-		log.Error("reconcile sessions on boot failed", "err", reconcileErr)
-	}
-	if reconcileErr := lcStack.ReconcileRuntime(ctx); reconcileErr != nil {
-		log.Error("reconcile agent processes on boot failed", "err", reconcileErr)
-	}
 	if usagePipeline != nil {
 		usageDone = usagePipeline.Start(ctx)
 	}
-
 	// ponytail: 5s tolerates a brief frontend restart; tune if dev hot-reload trips it.
 	const supervisorGrace = 5 * time.Second
 
@@ -453,7 +570,20 @@ func Run() error {
 		}()
 	}
 
-	runErr := srv.Run(ctx)
+	var startupReconcileDone <-chan struct{}
+	runErr := srv.RunWithReady(ctx, func() {
+		done := make(chan struct{})
+		startupReconcileDone = done
+		go func() {
+			defer close(done)
+			if reconcileErr := sessMgr.ReconcileBackground(ctx); reconcileErr != nil {
+				log.Error("background session reconciliation on boot failed", "err", reconcileErr)
+			}
+			if reconcileErr := lcStack.ReconcileRuntime(ctx); reconcileErr != nil {
+				log.Error("background agent-process reconciliation on boot failed", "err", reconcileErr)
+			}
+		}()
+	})
 
 	// Both graceful shutdown paths (SIGTERM and POST /shutdown) funnel through
 	// srv.Run returning. We deliberately do NOT tear down sessions here: they
@@ -466,6 +596,14 @@ func Run() error {
 	// via defer) avoids the LIFO trap where a Stop() that blocks on ctx-cancel
 	// runs before the cancel: a non-signal exit path would hang otherwise.
 	stop()
+	if startupReconcileDone != nil {
+		<-startupReconcileDone
+	}
+	switchStopCtx, switchCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	if err := sessMgr.WaitAgentSwitchWorkers(switchStopCtx); err != nil {
+		log.Error("agent switch worker shutdown", "err", err)
+	}
+	switchCancel()
 	managedPreview.Close()
 	<-previewDone
 	// Close chat controllers before the lifecycle stack: each owns an app-server
@@ -477,7 +615,16 @@ func Run() error {
 	if usageDone != nil {
 		<-usageDone
 	}
+	if usagePricing != nil {
+		usagePricing.Wait()
+	}
 	lcStack.Stop()
+	// Tear the tailnet proxy down before the listener it fronts. `tailscale
+	// serve --bg` state lives in tailscaled and outlives this process, so
+	// leaving it would keep publishing a local port that no longer has the
+	// authenticated LAN listener behind it. Best-effort and never blocking:
+	// boot restore re-applies it against the next bound port.
+	bs.ShutdownServe()
 	lanStopCtx, lanCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer lanCancel()
 	if err := lan.Stop(lanStopCtx); err != nil {
@@ -487,6 +634,15 @@ func Run() error {
 		log.Error("cdc pipeline shutdown", "err", err)
 	}
 	return runErr
+}
+
+func usagePipelineWatchRoots(roots usagesvc.SourceRoots) []string {
+	return []string{
+		roots.ClaudeProjects,
+		roots.CodexSessions,
+		roots.CodexArchived,
+		roots.KimiHome,
+	}
 }
 
 func seedScratchProjectOnBoot(ctx context.Context, cfg config.Config, projects *projectsvc.Service) error {

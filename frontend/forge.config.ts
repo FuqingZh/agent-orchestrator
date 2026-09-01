@@ -3,17 +3,42 @@ import { VitePlugin } from "@electron-forge/plugin-vite";
 import MakerNSIS from "./makers/maker-nsis";
 import MakerDMG, { sealDmg, verifyDmg } from "./makers/maker-dmg";
 import MakerAppImage from "./makers/maker-appimage";
-import { writeFileSync } from "node:fs";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
 
-// Default GitHub release target (production). aoagents was the temporary rewrite
-// home; releases land on AgentWrapper (spec §1.1).
-const DEFAULT_RELEASE_REPO = "AgentWrapper/agent-orchestrator";
+// Default GitHub release target (production). Releases land on Untrivial-ai
+// (the org the repo was transferred to in July 2026; AgentWrapper and aoagents
+// are prior homes). Builds cut by CI must NOT rely on this fallback: the
+// workflows set AO_RELEASE_REPO to the repo they run in, and build-artifacts.yml
+// asserts the baked app-update.yml matches it, so a future org/repo rename
+// fails the build instead of stranding the fleet on a redirect (#3523).
+const DEFAULT_RELEASE_REPO = "Untrivial-ai/agent-orchestrator";
 
 // The packaged binary name (no extension). Single source of truth: the packager
 // names the exe/ELF from this, and the NSIS + deb makers must point their
 // shortcut/launcher at the SAME name. Drift here means a broken Start menu
 // shortcut on Windows (#2414) or "could not find the Electron app binary" on deb.
 const EXECUTABLE_NAME = "agent-orchestrator";
+const AUTH_PROTOCOL = {
+	name: "Agent Orchestrator authentication callback",
+	schemes: ["ao-app"],
+};
+const AUTH_PROTOCOL_MIME_TYPE = "x-scheme-handler/ao-app";
+
+export function extraResourcesForPlatform(platform: NodeJS.Platform): string[] {
+	return [
+		"daemon",
+		"agent-browser",
+		"resources/acp-runtime",
+		...(platform === "darwin" || platform === "linux" ? ["tmux"] : []),
+		"assets/icon.png",
+		"assets/icon.ico",
+		"assets/trayIconTemplate.png",
+		"assets/trayIconTemplate@2x.png",
+		"app-update.yml",
+	];
+}
 
 // parseReleaseRepo turns an "owner/repo" string (from AO_RELEASE_REPO) into the
 // publisher-github { owner, name } shape, falling back to the production default
@@ -33,21 +58,13 @@ const config: ForgeConfig = {
 		appBundleId: "dev.agent-orchestrator.desktop",
 		name: "Agent Orchestrator",
 		executableName: EXECUTABLE_NAME,
+		protocols: [AUTH_PROTOCOL],
 		appCategoryType: "public.app-category.developer-tools",
 		// App icon. electron-packager appends the per-platform extension
 		// (.icns on macOS, .ico on Windows); Linux menu icons come from the
 		// deb/rpm makers below, and the runtime window icon from src/main.ts.
 		icon: "assets/icon",
-		extraResource: [
-			"daemon",
-				"agent-browser",
-				"resources/acp-runtime",
-			"assets/icon.png",
-			"assets/icon.ico",
-			"assets/trayIconTemplate.png",
-			"assets/trayIconTemplate@2x.png",
-			"app-update.yml",
-		],
+		extraResource: extraResourcesForPlatform(process.platform),
 		// Notarization. Two paths:
 		//  - CI: an App Store Connect API key. APPLE_API_KEY is a PATH to the .p8
 		//    (the workflow decodes APPLE_API_KEY_BASE64 to a temp file), plus the
@@ -89,6 +106,26 @@ const config: ForgeConfig = {
 				"",
 			].join("\n");
 			writeFileSync("app-update.yml", yml);
+		},
+		// Assert the native resource survived Electron Packager's copy/asar/sign
+		// pipeline. A source build succeeding is not enough: a missing extraResource
+		// would otherwise publish an app that silently fell back to machine tmux.
+		postPackage: async (_forgeConfig, packageResult) => {
+			if (packageResult.platform !== "darwin" && packageResult.platform !== "linux") return;
+			for (const outputPath of packageResult.outputPaths) {
+				let resourcesPath = path.join(outputPath, "resources");
+				if (packageResult.platform === "darwin") {
+					const appBundle = readdirSync(outputPath).find((entry) => entry.endsWith(".app"));
+					if (!appBundle) throw new Error(`packaged macOS app bundle missing from ${outputPath}`);
+					resourcesPath = path.join(outputPath, appBundle, "Contents", "Resources");
+				}
+				const binary = path.join(resourcesPath, "tmux", "bin", "tmux");
+				if (!existsSync(binary)) throw new Error(`packaged tmux missing from ${binary}`);
+				const version = spawnSync(binary, ["-V"], { encoding: "utf8" });
+				if (version.status !== 0 || version.stdout.trim() !== "tmux 3.5a") {
+					throw new Error(`packaged tmux failed verification at ${binary}: ${version.stderr || version.stdout}`);
+				}
+			}
 		},
 		// The dmg container is NOT signed, notarized or stapled by any maker
 		// (neither Forge's maker-dmg nor app-builder-lib's dmg target does it), and
@@ -156,6 +193,7 @@ const config: ForgeConfig = {
 				appId: "dev.agent-orchestrator.desktop",
 				productName: "Agent Orchestrator",
 				icon: "assets/icon.png",
+				protocols: [AUTH_PROTOCOL],
 			},
 			["linux"],
 		),
@@ -170,6 +208,7 @@ const config: ForgeConfig = {
 					icon: "assets/icon.png",
 					maintainer: "Agent Orchestrator",
 					homepage: "https://github.com/aoagents/agent-orchestrator",
+					mimeType: [AUTH_PROTOCOL_MIME_TYPE],
 				},
 			},
 		},
@@ -181,6 +220,7 @@ const config: ForgeConfig = {
 					// rpmbuild rejects a spec with an empty License field.
 					license: "MIT",
 					homepage: "https://github.com/aoagents/agent-orchestrator",
+					mimeType: [AUTH_PROTOCOL_MIME_TYPE],
 				},
 			},
 		},
@@ -192,8 +232,9 @@ const config: ForgeConfig = {
 			// fork without a source edit. AO_RELEASE_REPO is "owner/repo"; it defaults
 			// to the production target. The dev/test loop sets
 			// AO_RELEASE_REPO=harshitsinghbhandari/agent-orchestrator (spec §1.1, §8).
-			// Note: aoagents/agent-orchestrator was the temporary rewrite home and is
-			// intentionally NOT the default; releases land on AgentWrapper.
+			// Note: aoagents/agent-orchestrator and AgentWrapper/agent-orchestrator
+			// are prior homes and intentionally NOT the default; releases land on
+			// Untrivial-ai.
 			config: {
 				repository: parseReleaseRepo(process.env.AO_RELEASE_REPO),
 				prerelease: process.env.AO_RELEASE_PRERELEASE === "true",

@@ -13,6 +13,32 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
+const activateConversationBranchSession = `-- name: ActivateConversationBranchSession :execrows
+UPDATE sessions
+SET provider_conversation_id = ?, controller_generation = ?, updated_at = ?
+WHERE id = ? AND session_mode = 'chat' AND is_terminated = 0
+`
+
+type ActivateConversationBranchSessionParams struct {
+	ProviderConversationID string
+	ControllerGeneration   string
+	UpdatedAt              time.Time
+	ID                     domain.SessionID
+}
+
+func (q *Queries) ActivateConversationBranchSession(ctx context.Context, arg ActivateConversationBranchSessionParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, activateConversationBranchSession,
+		arg.ProviderConversationID,
+		arg.ControllerGeneration,
+		arg.UpdatedAt,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const claimChatControllerGeneration = `-- name: ClaimChatControllerGeneration :execrows
 UPDATE sessions
 SET controller_generation = ?, updated_at = ?
@@ -42,6 +68,7 @@ SET session_mode = ?,
     runtime_handle_id = '',
     runtime_launch_id = '',
     agent_session_id = ?,
+    agent_session_id_launch_id = '',
     provider_conversation_id = ?,
     controller_generation = '',
     activity_state = 'idle',
@@ -83,12 +110,13 @@ func (q *Queries) CommitSessionControllerEpoch(ctx context.Context, arg CommitSe
 const getSession = `-- name: GetSession :one
 SELECT id, project_id, num, issue_id, kind, harness,
     activity_state, activity_last_at, is_terminated, branch, workspace_path,
-    runtime_handle_id, agent_session_id, prompt,
+    runtime_handle_id, agent_session_id, agent_session_id_launch_id, prompt,
     created_at, updated_at, display_name, first_signal_at, preview_url,
     preview_revision, cleanup_generation, runtime_launch_id,
     workspace_repo_path, terminate_on_pr_merge, diff_base_sha, diff_base_ref,
-    reviewer_harness, is_pinned, pinned_at, browser_capability_verifier,
-    session_mode, provider_conversation_id, controller_generation
+    reviewer_harness, is_pinned, pinned_at,
+    session_mode, provider_conversation_id, controller_generation, browser_capability_verifier,
+    latest_user_prompt, latest_user_prompt_at, latest_assistant_update, native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, model
 FROM sessions WHERE id = ?
 `
 
@@ -106,6 +134,7 @@ type GetSessionRow struct {
 	WorkspacePath             string
 	RuntimeHandleID           string
 	AgentSessionID            string
+	AgentSessionIDLaunchID    string
 	Prompt                    string
 	CreatedAt                 time.Time
 	UpdatedAt                 time.Time
@@ -122,10 +151,18 @@ type GetSessionRow struct {
 	ReviewerHarness           domain.ReviewerHarness
 	IsPinned                  bool
 	PinnedAt                  sql.NullTime
-	BrowserCapabilityVerifier string
 	SessionMode               domain.SessionMode
 	ProviderConversationID    string
 	ControllerGeneration      string
+	BrowserCapabilityVerifier string
+	LatestUserPrompt          string
+	LatestUserPromptAt        sql.NullTime
+	LatestAssistantUpdate     string
+	NativeTranscriptPath      string
+	AutoInjectReview          bool
+	AutoInjectCI              bool
+	AutoReviewEnabled         bool
+	Model                     string
 }
 
 func (q *Queries) GetSession(ctx context.Context, id domain.SessionID) (GetSessionRow, error) {
@@ -145,6 +182,7 @@ func (q *Queries) GetSession(ctx context.Context, id domain.SessionID) (GetSessi
 		&i.WorkspacePath,
 		&i.RuntimeHandleID,
 		&i.AgentSessionID,
+		&i.AgentSessionIDLaunchID,
 		&i.Prompt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
@@ -161,28 +199,37 @@ func (q *Queries) GetSession(ctx context.Context, id domain.SessionID) (GetSessi
 		&i.ReviewerHarness,
 		&i.IsPinned,
 		&i.PinnedAt,
-		&i.BrowserCapabilityVerifier,
 		&i.SessionMode,
 		&i.ProviderConversationID,
 		&i.ControllerGeneration,
+		&i.BrowserCapabilityVerifier,
+		&i.LatestUserPrompt,
+		&i.LatestUserPromptAt,
+		&i.LatestAssistantUpdate,
+		&i.NativeTranscriptPath,
+		&i.AutoInjectReview,
+		&i.AutoInjectCI,
+		&i.AutoReviewEnabled,
+		&i.Model,
 	)
 	return i, err
 }
 
 const insertSession = `-- name: InsertSession :exec
 INSERT INTO sessions (
-    id, project_id, num, issue_id, kind, harness, reviewer_harness, display_name,
+    id, project_id, num, issue_id, kind, harness, reviewer_harness, auto_review_enabled, display_name,
     activity_state, activity_last_at, first_signal_at, is_terminated,
     branch, workspace_path, workspace_repo_path, diff_base_sha, diff_base_ref, runtime_handle_id,
-    runtime_launch_id, agent_session_id, prompt,
+    runtime_launch_id, agent_session_id, agent_session_id_launch_id, prompt,
+    latest_user_prompt, latest_user_prompt_at, latest_assistant_update, native_transcript_path,
     preview_url, preview_revision, terminate_on_pr_merge, cleanup_generation, browser_capability_verifier,
-    session_mode, provider_conversation_id, controller_generation,
-    created_at, updated_at, is_pinned, pinned_at
+    session_mode, provider_conversation_id, controller_generation, model,
+    created_at, updated_at, is_pinned, pinned_at, auto_inject_review, auto_inject_ci
 ) VALUES (
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-    ?, ?, ?
+    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 )
 `
 
@@ -194,6 +241,7 @@ type InsertSessionParams struct {
 	Kind                      domain.SessionKind
 	Harness                   domain.AgentHarness
 	ReviewerHarness           domain.ReviewerHarness
+	AutoReviewEnabled         bool
 	DisplayName               string
 	ActivityState             domain.ActivityState
 	ActivityLastAt            time.Time
@@ -207,7 +255,12 @@ type InsertSessionParams struct {
 	RuntimeHandleID           string
 	RuntimeLaunchID           string
 	AgentSessionID            string
+	AgentSessionIDLaunchID    string
 	Prompt                    string
+	LatestUserPrompt          string
+	LatestUserPromptAt        sql.NullTime
+	LatestAssistantUpdate     string
+	NativeTranscriptPath      string
 	PreviewURL                string
 	PreviewRevision           int64
 	TerminateOnPRMerge        bool
@@ -216,10 +269,13 @@ type InsertSessionParams struct {
 	SessionMode               domain.SessionMode
 	ProviderConversationID    string
 	ControllerGeneration      string
+	Model                     string
 	CreatedAt                 time.Time
 	UpdatedAt                 time.Time
 	IsPinned                  bool
 	PinnedAt                  sql.NullTime
+	AutoInjectReview          bool
+	AutoInjectCI              bool
 }
 
 func (q *Queries) InsertSession(ctx context.Context, arg InsertSessionParams) error {
@@ -231,6 +287,7 @@ func (q *Queries) InsertSession(ctx context.Context, arg InsertSessionParams) er
 		arg.Kind,
 		arg.Harness,
 		arg.ReviewerHarness,
+		arg.AutoReviewEnabled,
 		arg.DisplayName,
 		arg.ActivityState,
 		arg.ActivityLastAt,
@@ -244,7 +301,12 @@ func (q *Queries) InsertSession(ctx context.Context, arg InsertSessionParams) er
 		arg.RuntimeHandleID,
 		arg.RuntimeLaunchID,
 		arg.AgentSessionID,
+		arg.AgentSessionIDLaunchID,
 		arg.Prompt,
+		arg.LatestUserPrompt,
+		arg.LatestUserPromptAt,
+		arg.LatestAssistantUpdate,
+		arg.NativeTranscriptPath,
 		arg.PreviewURL,
 		arg.PreviewRevision,
 		arg.TerminateOnPRMerge,
@@ -253,10 +315,13 @@ func (q *Queries) InsertSession(ctx context.Context, arg InsertSessionParams) er
 		arg.SessionMode,
 		arg.ProviderConversationID,
 		arg.ControllerGeneration,
+		arg.Model,
 		arg.CreatedAt,
 		arg.UpdatedAt,
 		arg.IsPinned,
 		arg.PinnedAt,
+		arg.AutoInjectReview,
+		arg.AutoInjectCI,
 	)
 	return err
 }
@@ -264,12 +329,13 @@ func (q *Queries) InsertSession(ctx context.Context, arg InsertSessionParams) er
 const listAllSessions = `-- name: ListAllSessions :many
 SELECT id, project_id, num, issue_id, kind, harness,
     activity_state, activity_last_at, is_terminated, branch, workspace_path,
-    runtime_handle_id, agent_session_id, prompt,
+    runtime_handle_id, agent_session_id, agent_session_id_launch_id, prompt,
     created_at, updated_at, display_name, first_signal_at, preview_url,
     preview_revision, cleanup_generation, runtime_launch_id,
     workspace_repo_path, terminate_on_pr_merge, diff_base_sha, diff_base_ref,
-    reviewer_harness, is_pinned, pinned_at, browser_capability_verifier,
-    session_mode, provider_conversation_id, controller_generation
+    reviewer_harness, is_pinned, pinned_at,
+    session_mode, provider_conversation_id, controller_generation, browser_capability_verifier,
+    latest_user_prompt, latest_user_prompt_at, latest_assistant_update, native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, model
 FROM sessions ORDER BY project_id, num
 `
 
@@ -287,6 +353,7 @@ type ListAllSessionsRow struct {
 	WorkspacePath             string
 	RuntimeHandleID           string
 	AgentSessionID            string
+	AgentSessionIDLaunchID    string
 	Prompt                    string
 	CreatedAt                 time.Time
 	UpdatedAt                 time.Time
@@ -303,10 +370,18 @@ type ListAllSessionsRow struct {
 	ReviewerHarness           domain.ReviewerHarness
 	IsPinned                  bool
 	PinnedAt                  sql.NullTime
-	BrowserCapabilityVerifier string
 	SessionMode               domain.SessionMode
 	ProviderConversationID    string
 	ControllerGeneration      string
+	BrowserCapabilityVerifier string
+	LatestUserPrompt          string
+	LatestUserPromptAt        sql.NullTime
+	LatestAssistantUpdate     string
+	NativeTranscriptPath      string
+	AutoInjectReview          bool
+	AutoInjectCI              bool
+	AutoReviewEnabled         bool
+	Model                     string
 }
 
 func (q *Queries) ListAllSessions(ctx context.Context) ([]ListAllSessionsRow, error) {
@@ -332,6 +407,7 @@ func (q *Queries) ListAllSessions(ctx context.Context) ([]ListAllSessionsRow, er
 			&i.WorkspacePath,
 			&i.RuntimeHandleID,
 			&i.AgentSessionID,
+			&i.AgentSessionIDLaunchID,
 			&i.Prompt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
@@ -348,10 +424,18 @@ func (q *Queries) ListAllSessions(ctx context.Context) ([]ListAllSessionsRow, er
 			&i.ReviewerHarness,
 			&i.IsPinned,
 			&i.PinnedAt,
-			&i.BrowserCapabilityVerifier,
 			&i.SessionMode,
 			&i.ProviderConversationID,
 			&i.ControllerGeneration,
+			&i.BrowserCapabilityVerifier,
+			&i.LatestUserPrompt,
+			&i.LatestUserPromptAt,
+			&i.LatestAssistantUpdate,
+			&i.NativeTranscriptPath,
+			&i.AutoInjectReview,
+			&i.AutoInjectCI,
+			&i.AutoReviewEnabled,
+			&i.Model,
 		); err != nil {
 			return nil, err
 		}
@@ -369,12 +453,13 @@ func (q *Queries) ListAllSessions(ctx context.Context) ([]ListAllSessionsRow, er
 const listSessionsByProject = `-- name: ListSessionsByProject :many
 SELECT id, project_id, num, issue_id, kind, harness,
     activity_state, activity_last_at, is_terminated, branch, workspace_path,
-    runtime_handle_id, agent_session_id, prompt,
+    runtime_handle_id, agent_session_id, agent_session_id_launch_id, prompt,
     created_at, updated_at, display_name, first_signal_at, preview_url,
     preview_revision, cleanup_generation, runtime_launch_id,
     workspace_repo_path, terminate_on_pr_merge, diff_base_sha, diff_base_ref,
-    reviewer_harness, is_pinned, pinned_at, browser_capability_verifier,
-    session_mode, provider_conversation_id, controller_generation
+    reviewer_harness, is_pinned, pinned_at,
+    session_mode, provider_conversation_id, controller_generation, browser_capability_verifier,
+    latest_user_prompt, latest_user_prompt_at, latest_assistant_update, native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, model
 FROM sessions WHERE project_id = ? ORDER BY num
 `
 
@@ -392,6 +477,7 @@ type ListSessionsByProjectRow struct {
 	WorkspacePath             string
 	RuntimeHandleID           string
 	AgentSessionID            string
+	AgentSessionIDLaunchID    string
 	Prompt                    string
 	CreatedAt                 time.Time
 	UpdatedAt                 time.Time
@@ -408,10 +494,18 @@ type ListSessionsByProjectRow struct {
 	ReviewerHarness           domain.ReviewerHarness
 	IsPinned                  bool
 	PinnedAt                  sql.NullTime
-	BrowserCapabilityVerifier string
 	SessionMode               domain.SessionMode
 	ProviderConversationID    string
 	ControllerGeneration      string
+	BrowserCapabilityVerifier string
+	LatestUserPrompt          string
+	LatestUserPromptAt        sql.NullTime
+	LatestAssistantUpdate     string
+	NativeTranscriptPath      string
+	AutoInjectReview          bool
+	AutoInjectCI              bool
+	AutoReviewEnabled         bool
+	Model                     string
 }
 
 func (q *Queries) ListSessionsByProject(ctx context.Context, projectID domain.ProjectID) ([]ListSessionsByProjectRow, error) {
@@ -437,6 +531,7 @@ func (q *Queries) ListSessionsByProject(ctx context.Context, projectID domain.Pr
 			&i.WorkspacePath,
 			&i.RuntimeHandleID,
 			&i.AgentSessionID,
+			&i.AgentSessionIDLaunchID,
 			&i.Prompt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
@@ -453,10 +548,18 @@ func (q *Queries) ListSessionsByProject(ctx context.Context, projectID domain.Pr
 			&i.ReviewerHarness,
 			&i.IsPinned,
 			&i.PinnedAt,
-			&i.BrowserCapabilityVerifier,
 			&i.SessionMode,
 			&i.ProviderConversationID,
 			&i.ControllerGeneration,
+			&i.BrowserCapabilityVerifier,
+			&i.LatestUserPrompt,
+			&i.LatestUserPromptAt,
+			&i.LatestAssistantUpdate,
+			&i.NativeTranscriptPath,
+			&i.AutoInjectReview,
+			&i.AutoInjectCI,
+			&i.AutoReviewEnabled,
+			&i.Model,
 		); err != nil {
 			return nil, err
 		}
@@ -480,6 +583,57 @@ func (q *Queries) NextSessionNum(ctx context.Context, projectID domain.ProjectID
 	var next int64
 	err := row.Scan(&next)
 	return next, err
+}
+
+const recordSessionHumanMessage = `-- name: RecordSessionHumanMessage :execrows
+UPDATE sessions SET
+    latest_user_prompt = ?1,
+    latest_user_prompt_at = ?2,
+    updated_at = MAX(updated_at, ?2)
+WHERE id = ?3
+  AND is_terminated = 0
+  AND (latest_user_prompt_at IS NULL OR latest_user_prompt_at <= ?2)
+`
+
+type RecordSessionHumanMessageParams struct {
+	LatestUserPrompt   string
+	LatestUserPromptAt sql.NullTime
+	ID                 domain.SessionID
+}
+
+// Chat message insertion already owns controller/idempotency fencing. Compare
+// against the dedicated fact timestamp here so unrelated lifecycle writes do
+// not suppress a newer human message.
+func (q *Queries) RecordSessionHumanMessage(ctx context.Context, arg RecordSessionHumanMessageParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, recordSessionHumanMessage, arg.LatestUserPrompt, arg.LatestUserPromptAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const recordSessionLatestUserPrompt = `-- name: RecordSessionLatestUserPrompt :execrows
+UPDATE sessions SET
+    latest_user_prompt = ?1,
+    latest_user_prompt_at = ?2,
+    updated_at = ?2
+WHERE id = ?3
+  AND is_terminated = 0
+  AND updated_at <= ?2
+`
+
+type RecordSessionLatestUserPromptParams struct {
+	LatestUserPrompt string
+	UpdatedAt        sql.NullTime
+	ID               domain.SessionID
+}
+
+func (q *Queries) RecordSessionLatestUserPrompt(ctx context.Context, arg RecordSessionLatestUserPromptParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, recordSessionLatestUserPrompt, arg.LatestUserPrompt, arg.UpdatedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const renameSession = `-- name: RenameSession :execrows
@@ -509,6 +663,9 @@ SELECT EXISTS(
       AND runtime_handle_id = ''
       AND agent_session_id = ''
       AND prompt = ''
+      AND latest_user_prompt = ''
+      AND latest_assistant_update = ''
+      AND native_transcript_path = ''
 ) AS is_seed
 `
 
@@ -522,6 +679,60 @@ func (q *Queries) SessionIsSeed(ctx context.Context, id domain.SessionID) (bool,
 	var is_seed bool
 	err := row.Scan(&is_seed)
 	return is_seed, err
+}
+
+const setSessionAutoInjectCI = `-- name: SetSessionAutoInjectCI :execrows
+UPDATE sessions SET auto_inject_ci = ?, updated_at = ? WHERE id = ?
+`
+
+type SetSessionAutoInjectCIParams struct {
+	AutoInjectCI bool
+	UpdatedAt    time.Time
+	ID           domain.SessionID
+}
+
+func (q *Queries) SetSessionAutoInjectCI(ctx context.Context, arg SetSessionAutoInjectCIParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setSessionAutoInjectCI, arg.AutoInjectCI, arg.UpdatedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setSessionAutoInjectReview = `-- name: SetSessionAutoInjectReview :execrows
+UPDATE sessions SET auto_inject_review = ?, updated_at = ? WHERE id = ?
+`
+
+type SetSessionAutoInjectReviewParams struct {
+	AutoInjectReview bool
+	UpdatedAt        time.Time
+	ID               domain.SessionID
+}
+
+func (q *Queries) SetSessionAutoInjectReview(ctx context.Context, arg SetSessionAutoInjectReviewParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setSessionAutoInjectReview, arg.AutoInjectReview, arg.UpdatedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setSessionAutoReview = `-- name: SetSessionAutoReview :execrows
+UPDATE sessions SET auto_review_enabled = ?, updated_at = ? WHERE id = ?
+`
+
+type SetSessionAutoReviewParams struct {
+	AutoReviewEnabled bool
+	UpdatedAt         time.Time
+	ID                domain.SessionID
+}
+
+func (q *Queries) SetSessionAutoReview(ctx context.Context, arg SetSessionAutoReviewParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setSessionAutoReview, arg.AutoReviewEnabled, arg.UpdatedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const setSessionPinned = `-- name: SetSessionPinned :execrows
@@ -605,16 +816,69 @@ func (q *Queries) SetSessionTerminateOnPRMerge(ctx context.Context, arg SetSessi
 	return result.RowsAffected()
 }
 
+const updateBrowserCapabilityVerifier = `-- name: UpdateBrowserCapabilityVerifier :execrows
+UPDATE sessions SET
+    browser_capability_verifier = ?1,
+    updated_at = MAX(updated_at, ?2)
+WHERE id = ?3
+  AND harness = ?4
+  AND session_mode = ?5
+  AND is_terminated = ?6
+  AND runtime_launch_id = ?7
+  AND agent_session_id = ?8
+  AND agent_session_id_launch_id = ?9
+  AND provider_conversation_id = ?10
+  AND controller_generation = ?11
+`
+
+type UpdateBrowserCapabilityVerifierParams struct {
+	BrowserCapabilityVerifier      string
+	UpdatedAt                      interface{}
+	ID                             domain.SessionID
+	ExpectedHarness                domain.AgentHarness
+	ExpectedSessionMode            domain.SessionMode
+	ExpectedIsTerminated           bool
+	ExpectedRuntimeLaunchID        string
+	ExpectedAgentSessionID         string
+	ExpectedAgentSessionIDLaunchID string
+	ExpectedProviderConversationID string
+	ExpectedControllerGeneration   string
+}
+
+// Rotate only the browser credential for the exact controller owner observed by
+// the launcher. This must not replay a stale SessionRecord over newer lifecycle,
+// activity, termination, or provider ownership facts.
+func (q *Queries) UpdateBrowserCapabilityVerifier(ctx context.Context, arg UpdateBrowserCapabilityVerifierParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateBrowserCapabilityVerifier,
+		arg.BrowserCapabilityVerifier,
+		arg.UpdatedAt,
+		arg.ID,
+		arg.ExpectedHarness,
+		arg.ExpectedSessionMode,
+		arg.ExpectedIsTerminated,
+		arg.ExpectedRuntimeLaunchID,
+		arg.ExpectedAgentSessionID,
+		arg.ExpectedAgentSessionIDLaunchID,
+		arg.ExpectedProviderConversationID,
+		arg.ExpectedControllerGeneration,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const updateSession = `-- name: UpdateSession :exec
 UPDATE sessions SET
-    issue_id = ?, kind = ?, harness = ?, reviewer_harness = ?, display_name = ?,
+    issue_id = ?, kind = ?, harness = ?, reviewer_harness = ?, auto_review_enabled = ?, display_name = ?,
     activity_state = ?, activity_last_at = ?, first_signal_at = ?, is_terminated = ?,
     branch = ?, workspace_path = ?, workspace_repo_path = ?, diff_base_sha = ?, diff_base_ref = ?, runtime_handle_id = ?,
-    runtime_launch_id = ?, agent_session_id = ?, prompt = ?,
+    runtime_launch_id = ?, agent_session_id = ?, agent_session_id_launch_id = ?, prompt = ?,
+    latest_user_prompt = ?, latest_user_prompt_at = ?, latest_assistant_update = ?, native_transcript_path = ?,
     preview_url = ?, preview_revision = ?, terminate_on_pr_merge = ?,
     cleanup_generation = ?, browser_capability_verifier = ?,
-    provider_conversation_id = ?, controller_generation = ?, updated_at = ?,
-    is_pinned = ?, pinned_at = ?
+    provider_conversation_id = ?, controller_generation = ?, model = ?, updated_at = ?,
+    is_pinned = ?, pinned_at = ?, auto_inject_review = ?, auto_inject_ci = ?
 WHERE id = ?
 `
 
@@ -623,6 +887,7 @@ type UpdateSessionParams struct {
 	Kind                      domain.SessionKind
 	Harness                   domain.AgentHarness
 	ReviewerHarness           domain.ReviewerHarness
+	AutoReviewEnabled         bool
 	DisplayName               string
 	ActivityState             domain.ActivityState
 	ActivityLastAt            time.Time
@@ -636,7 +901,12 @@ type UpdateSessionParams struct {
 	RuntimeHandleID           string
 	RuntimeLaunchID           string
 	AgentSessionID            string
+	AgentSessionIDLaunchID    string
 	Prompt                    string
+	LatestUserPrompt          string
+	LatestUserPromptAt        sql.NullTime
+	LatestAssistantUpdate     string
+	NativeTranscriptPath      string
 	PreviewURL                string
 	PreviewRevision           int64
 	TerminateOnPRMerge        bool
@@ -644,9 +914,12 @@ type UpdateSessionParams struct {
 	BrowserCapabilityVerifier string
 	ProviderConversationID    string
 	ControllerGeneration      string
+	Model                     string
 	UpdatedAt                 time.Time
 	IsPinned                  bool
 	PinnedAt                  sql.NullTime
+	AutoInjectReview          bool
+	AutoInjectCI              bool
 	ID                        domain.SessionID
 }
 
@@ -656,6 +929,7 @@ func (q *Queries) UpdateSession(ctx context.Context, arg UpdateSessionParams) er
 		arg.Kind,
 		arg.Harness,
 		arg.ReviewerHarness,
+		arg.AutoReviewEnabled,
 		arg.DisplayName,
 		arg.ActivityState,
 		arg.ActivityLastAt,
@@ -669,7 +943,12 @@ func (q *Queries) UpdateSession(ctx context.Context, arg UpdateSessionParams) er
 		arg.RuntimeHandleID,
 		arg.RuntimeLaunchID,
 		arg.AgentSessionID,
+		arg.AgentSessionIDLaunchID,
 		arg.Prompt,
+		arg.LatestUserPrompt,
+		arg.LatestUserPromptAt,
+		arg.LatestAssistantUpdate,
+		arg.NativeTranscriptPath,
 		arg.PreviewURL,
 		arg.PreviewRevision,
 		arg.TerminateOnPRMerge,
@@ -677,9 +956,12 @@ func (q *Queries) UpdateSession(ctx context.Context, arg UpdateSessionParams) er
 		arg.BrowserCapabilityVerifier,
 		arg.ProviderConversationID,
 		arg.ControllerGeneration,
+		arg.Model,
 		arg.UpdatedAt,
 		arg.IsPinned,
 		arg.PinnedAt,
+		arg.AutoInjectReview,
+		arg.AutoInjectCI,
 		arg.ID,
 	)
 	return err

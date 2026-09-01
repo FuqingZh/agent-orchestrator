@@ -1,37 +1,65 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
+import { sidebarIsCompact, sidebarIsVisible, sidebarOccupiesLayout, useUiStore } from "./ui-store";
 
-// developerMode initializes from localStorage at module load, so each case resets
-// modules and re-imports to exercise the real initialization path.
-describe("ui-store developerMode persistence", () => {
+describe("sidebar workspace pressure", () => {
 	beforeEach(() => {
 		window.localStorage.clear();
-		vi.resetModules();
+		useUiStore.setState({
+			isSidebarOpen: true,
+			isSidebarAutoCollapsed: false,
+			sidebarAutoCollapseOverride: false,
+			sidebarWorkspaceDemandPx: null,
+		});
 	});
 
-	it("defaults to off when nothing is stored", async () => {
-		const { useUiStore } = await import("./ui-store");
-		expect(useUiStore.getState().developerMode).toBe(false);
+	it("temporarily compacts navigation without changing the saved preference", () => {
+		useUiStore.getState().setSidebarAutoCollapsed(true);
+
+		const state = useUiStore.getState();
+		expect(state.isSidebarOpen).toBe(true);
+		expect(sidebarIsCompact(state)).toBe(true);
+		expect(sidebarIsVisible(state)).toBe(false);
+		expect(window.localStorage.getItem("ao.sidebar.open")).toBeNull();
+
+		useUiStore.getState().setSidebarAutoCollapsed(false);
+		expect(sidebarIsVisible(useUiStore.getState())).toBe(true);
 	});
 
-	it("restores an enabled flag from stored ao.developerMode=true", async () => {
-		window.localStorage.setItem("ao.developerMode", "true");
-		const { useUiStore } = await import("./ui-store");
-		expect(useUiStore.getState().developerMode).toBe(true);
+	it("returns a manually expanded sidebar to the compact rail under active pressure", () => {
+		useUiStore.getState().setSidebarAutoCollapsed(true);
+		useUiStore.getState().toggleSidebar();
+
+		let state = useUiStore.getState();
+		expect(state.isSidebarOpen).toBe(true);
+		expect(state.sidebarAutoCollapseOverride).toBe(true);
+		expect(sidebarIsVisible(state)).toBe(true);
+
+		useUiStore.getState().toggleSidebar();
+		state = useUiStore.getState();
+		expect(state.isSidebarOpen).toBe(true);
+		expect(sidebarIsCompact(state)).toBe(true);
+		expect(sidebarOccupiesLayout(state)).toBe(true);
+		expect(state.sidebarAutoCollapseOverride).toBe(false);
+		expect(sidebarIsVisible(state)).toBe(false);
+		expect(window.localStorage.getItem("ao.sidebar.open")).toBeNull();
 	});
 
-	it('treats any non-"true" stored value as off', async () => {
-		window.localStorage.setItem("ao.developerMode", "1");
-		const { useUiStore } = await import("./ui-store");
-		expect(useUiStore.getState().developerMode).toBe(false);
-	});
+	it("does not revoke an explicit expansion when pressure fluctuates during motion", () => {
+		useUiStore.getState().setSidebarAutoCollapsed(true);
+		useUiStore.getState().toggleSidebar();
+		useUiStore.getState().setSidebarAutoCollapsed(false);
+		useUiStore.getState().setSidebarAutoCollapsed(true);
 
-	it("setDeveloperMode writes localStorage and updates state", async () => {
-		const { useUiStore } = await import("./ui-store");
-		useUiStore.getState().setDeveloperMode(true);
-		expect(useUiStore.getState().developerMode).toBe(true);
-		expect(window.localStorage.getItem("ao.developerMode")).toBe("true");
-		useUiStore.getState().setDeveloperMode(false);
-		expect(useUiStore.getState().developerMode).toBe(false);
-		expect(window.localStorage.getItem("ao.developerMode")).toBe("false");
+		let state = useUiStore.getState();
+		expect(state.isSidebarAutoCollapsed).toBe(true);
+		expect(state.sidebarAutoCollapseOverride).toBe(true);
+		expect(sidebarIsVisible(state)).toBe(true);
+
+		useUiStore.getState().clearSidebarAutoCollapse();
+
+		state = useUiStore.getState();
+		expect(state.isSidebarOpen).toBe(true);
+		expect(state.sidebarAutoCollapseOverride).toBe(false);
+		expect(sidebarIsVisible(state)).toBe(true);
 	});
 });
