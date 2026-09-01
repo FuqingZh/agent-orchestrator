@@ -9,7 +9,9 @@ import (
 	"testing"
 )
 
-func TestV0128MigrationCompatibility(t *testing.T) {
+const currentForkMigrationVersion int64 = 118
+
+func TestV01210MigrationCompatibility(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		startVersion int64
@@ -61,8 +63,8 @@ WHERE is_applied = 1
 `).Scan(&current); err != nil {
 				t.Fatalf("read current migration version: %v", err)
 			}
-			if current != 108 {
-				t.Fatalf("current migration version = %d, want 108", current)
+			if current != currentForkMigrationVersion {
+				t.Fatalf("current migration version = %d, want %d", current, currentForkMigrationVersion)
 			}
 
 			var appliedBefore int
@@ -142,8 +144,8 @@ WHERE is_applied = 1
 `).Scan(&current); err != nil {
 		t.Fatalf("read repaired migration version: %v", err)
 	}
-	if current != 108 {
-		t.Fatalf("repaired migration version = %d, want 108", current)
+	if current != currentForkMigrationVersion {
+		t.Fatalf("repaired migration version = %d, want %d", current, currentForkMigrationVersion)
 	}
 }
 

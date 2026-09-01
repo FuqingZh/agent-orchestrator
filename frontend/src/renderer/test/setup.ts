@@ -130,6 +130,7 @@ if (typeof window !== "undefined") {
 		},
 		theme: {
 			set: async () => undefined,
+			persistTerminal: async () => undefined,
 		},
 		menu: {
 			action: async () => undefined,
@@ -288,6 +289,12 @@ if (typeof window !== "undefined") {
 			signIn: async () => undefined,
 			signOut: async () => undefined,
 			onSessionChanged: () => () => undefined,
+		},
+		cloudCp: {
+			request: async () => ({ status: 401, headers: {}, body: "" }),
+			openStream: async () => ({ streamId: "stream_test" }),
+			closeStream: () => undefined,
+			onStreamEvent: () => () => undefined,
 		},
 	};
 } // end if (typeof window !== "undefined")

@@ -25,6 +25,11 @@ import type { TelemetryBootstrap } from "./shared/telemetry";
 import type { MigrationState } from "./main/app-state";
 import type { UpdateSettings, UpdateStatus } from "./main/update-settings";
 import type { CloudAccount } from "./shared/cloud-account";
+import type {
+	CloudCpProxyRequestInit,
+	CloudCpProxyResponse,
+	CloudCpStreamEvent,
+} from "./main/cloud-cp-proxy";
 import type { UpdateOutcome } from "./shared/update-telemetry";
 import type { UiSettings } from "./main/ui-settings";
 import type { UpdateCheckOptions } from "./main/auto-updater";
@@ -240,6 +245,8 @@ const api = {
 		// WebContentsView previews (which follow prefers-color-scheme) stay in sync
 		// with the shell. "system" lets both follow the OS.
 		set: (preference: "light" | "dark" | "system") => ipcRenderer.invoke("theme:set", preference) as Promise<void>,
+		persistTerminal: (scheme: "light" | "dark") =>
+			ipcRenderer.invoke("theme:persist-terminal", scheme) as Promise<void>,
 	},
 	menu: {
 		action: (action: string) => ipcRenderer.invoke("menu:action", action) as Promise<void>,
@@ -417,6 +424,27 @@ const api = {
 			ipcRenderer.on("cloud:sessionChanged", wrapped);
 			return () => {
 				ipcRenderer.off("cloud:sessionChanged", wrapped);
+			};
+		},
+	},
+	// Cloud control-plane transport. The CP has no CORS and the WorkOS bearer
+	// token lives only in the main process, so every CP call is proxied through
+	// main (main/cloud-cp-proxy.ts), which attaches the token; the token itself
+	// never crosses this bridge.
+	cloudCp: {
+		request: (init: CloudCpProxyRequestInit) =>
+			ipcRenderer.invoke("cloudCp:request", init) as Promise<CloudCpProxyResponse>,
+		openStream: (init: CloudCpProxyRequestInit) =>
+			ipcRenderer.invoke("cloudCp:openStream", init) as Promise<{ streamId: string }>,
+		closeStream: (streamId: string) => {
+			ipcRenderer.send("cloudCp:closeStream", streamId);
+		},
+		onStreamEvent: (streamId: string, listener: (event: CloudCpStreamEvent) => void) => {
+			const channel = `cloudCp:stream:${streamId}`;
+			const wrapped = (_event: Electron.IpcRendererEvent, event: CloudCpStreamEvent) => listener(event);
+			ipcRenderer.on(channel, wrapped);
+			return () => {
+				ipcRenderer.off(channel, wrapped);
 			};
 		},
 	},
