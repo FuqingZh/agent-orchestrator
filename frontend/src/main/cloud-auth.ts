@@ -374,7 +374,7 @@ async function completeCloudSignIn(
   code: string | null,
   callbackState: string | null,
   dataDir: string,
-): Promise<CloudAccount> {
+): Promise<CloudAccount | null> {
   if (!workos) throw new Error("WorkOS is not configured.");
   if (!code || !callbackState) throw new Error("WorkOS callback is incomplete.");
 
