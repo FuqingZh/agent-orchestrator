@@ -1,9 +1,9 @@
 # Upstream migration map
 
-Status: current for direct upstream `v0.12.8` synchronization
-(`c4abb3d0e19d048b48afaaf32694747212dc9e40`)
+Status: current for direct upstream `v0.12.10` synchronization
+(`ed88a86d12027e0e37aa793d2f016165dde18e83`)
 
-The runtime source follows upstream `v0.12.8`. The migration files below are
+The runtime source follows upstream `v0.12.10`. The migration files below are
 the only fork-line compatibility retained in the candidate. Already-published
 fork migrations are immutable; upstream migrations that collide with an
 unpublished fork number are copied byte-for-byte to the next available number.
@@ -93,7 +93,17 @@ byte-identical to the source file at the recorded upstream commit.
 | `0106_pr_comment_review_id.sql` | `c4abb3d0e19d048b48afaaf32694747212dc9e40` | `0106_pr_comment_review_id.sql` | `c3c58c0caf9e26dbaaa86e5b4bfafb34035c69279aa7cbec2d24b6139b594246` |
 | `0107_recovered_conversation_turns.sql` | `c4abb3d0e19d048b48afaaf32694747212dc9e40` | `0107_recovered_conversation_turns.sql` | `73a780f1311da4d8b711d2402c13b48ee02496eb166cda77b9016eb04cd5eb50` |
 | `0108_conversation_retry_source.sql` | `c4abb3d0e19d048b48afaaf32694747212dc9e40` | `0108_conversation_retry_source.sql` | `085d76517fca1cb742db6e5b702c1c0a10d82946b89376cc4d729dd6fec631cb` |
+| `0109_session_latest_user_prompt_at.sql` | `ed88a86d12027e0e37aa793d2f016165dde18e83` | `0109_session_latest_user_prompt_at.sql` | `a88f645744920aebd2b1afc40ee65ea90295ef2f6a6103f7e05e5d07eb51c0be` |
+| `0110_approximate_conversation_branches.sql` | `ed88a86d12027e0e37aa793d2f016165dde18e83` | `0110_approximate_conversation_branches.sql` | `c80ed2b986f078661070c5ef2df687565e7bb1e4c4c7a65c8aed37534085c866` |
+| `0111_pr_auto_inject_ci_cdc.sql` | `ed88a86d12027e0e37aa793d2f016165dde18e83` | `0111_pr_auto_inject_ci_cdc.sql` | `6cb013fc9a5b9d463332f1257a68d2163764e9dab1b75ca30cb4c286c5bee80a` |
+| `0112_app_settings_cloud_offering.sql` | `ed88a86d12027e0e37aa793d2f016165dde18e83` | `0112_app_settings_cloud_offering.sql` | `b3e103ac4f86583f59b7296dba1880c0c6de3ec016aafbc1ffdf13c1f9ed7819` |
+| `0113_usage_cost_estimation.sql` | `ed88a86d12027e0e37aa793d2f016165dde18e83` | `0113_usage_cost_estimation.sql` | `a8eb3809e3cebe9dcb720722444b36425ec363ad2975acb4a33501b5cce65629` |
+| `0114_usage_cost_candidate_canonical_index.sql` | `ed88a86d12027e0e37aa793d2f016165dde18e83` | `0114_usage_cost_candidate_canonical_index.sql` | `41d7882c98f9074f11cef695b3f7ee8f97a876caec205961716072063b959c05` |
+| `0115_usage_measurement_and_provider_usage.sql` | `ed88a86d12027e0e37aa793d2f016165dde18e83` | `0115_usage_measurement_and_provider_usage.sql` | `199e173a67bb4123c8278111853446725bef2143f040b89fff431be14e8b5f68` |
+| `0116_usage_billing_provider_source.sql` | `ed88a86d12027e0e37aa793d2f016165dde18e83` | `0116_usage_billing_provider_source.sql` | `f1675c0ec92745e9935af4aa1a825772f9f855e89b9a1ee5310d8ba1acb9c5e9` |
+| `0117_allow_kimi_usage.sql` | `ed88a86d12027e0e37aa793d2f016165dde18e83` | `0117_allow_kimi_usage.sql` | `e932be509b7bb72a06df9c693f09626eb1a9d7ac244522dc27c7f6c63211862c` |
+| `0118_cancelled_conversation_turns.sql` | `ed88a86d12027e0e37aa793d2f016165dde18e83` | `0118_cancelled_conversation_turns.sql` | `0293cfa419bbc800074f2b550f1d3f657e3b5c498a76c805be360c4d0cf49108` |
 
 The candidate has exactly one migration filename per numeric version. The
-observed upstream `main` migrations after `v0.12.8` are outside this stable
+observed upstream `main` migrations after `v0.12.10` are outside this stable
 baseline and are not reserved or cherry-picked here.

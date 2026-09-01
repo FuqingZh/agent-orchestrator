@@ -9,10 +9,11 @@ This file tracks progress. For what the product _is_ and how to run it, see the
 top-level [`README.md`](../README.md); for the backend mental model see
 [`architecture.md`](architecture.md).
 
-The active synchronization candidate follows exact upstream `v0.12.8` at
-`c4abb3d0e19d048b48afaaf32694747212dc9e40`. This records candidate source
-authority only: merge, publication, installation, and deployment are not
-claimed. See [`v0.12.8-sync-verification.md`](v0.12.8-sync-verification.md).
+The active synchronization candidate follows exact upstream `v0.12.10` at
+`ed88a86d12027e0e37aa793d2f016165dde18e83`. This records candidate source
+authority only: pull-request delivery, merge, publication, installation, and
+deployment are not claimed. See
+[`v0.12.10-sync-verification.md`](v0.12.10-sync-verification.md).
 
 ## Build & test
 
